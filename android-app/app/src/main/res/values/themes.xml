@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.AdventureCopilot" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#FF9800</item>
+        <item name="colorSecondary">#03A9F4</item>
+        <item name="android:statusBarColor">#121318</item>
+        <item name="android:navigationBarColor">#121318</item>
+    </style>
+</resources>

@@ -1,0 +1,47 @@
+# Secrets & Keystores (DO NOT COMMIT)
+*.jks
+*.keystore
+keystore.properties
+local.properties
+.env
+.env.*
+
+# Android build & Gradle caches
+android-app/.gradle/
+android-app/**/build/
+android-app/.idea/
+*.iml
+.cxx/
+
+# APK installers (distributed via GitHub Releases)
+*.apk
+*.aab
+apk_cai_dat/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Large media, datasets, models & generated outputs
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.pt
+*.pth
+datasets/
+models/
+runs/
+outputs/
+video mới/
+New folder/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
