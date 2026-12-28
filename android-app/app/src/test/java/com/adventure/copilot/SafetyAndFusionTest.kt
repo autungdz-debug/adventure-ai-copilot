@@ -529,4 +529,51 @@ class SafetyAndFusionTest {
         assertTrue("Expected depth scale < 0.75, got $scale", scale < 0.75f)
         DistanceEstimator.resetDepthScale()
     }
+
+    @Test
+    fun testOtaModelManifestParsingSha256AndStorageResolution() {
+        val manifestJson = """
+            {
+              "ok": true,
+              "models": [
+                {
+                  "name": "yolov8n.onnx",
+                  "size_bytes": 123456,
+                  "sha256": "ABCDEF0123456789",
+                  "updated_at": "2026-12-28 08:45:00",
+                  "url": "/models/yolov8n.onnx"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = ServerSyncClient.parseModelsManifestJson(manifestJson)
+        assertEquals(1, parsed.size)
+        assertEquals("yolov8n.onnx", parsed[0].name)
+        assertEquals(123456L, parsed[0].sizeBytes)
+        assertEquals("abcdef0123456789", parsed[0].sha256)
+
+        val tmpDir = java.nio.file.Files.createTempDirectory("ota_test").toFile()
+        try {
+            assertEquals(null, com.adventure.copilot.ai.YoloOnnxDetector.resolveOtaModelFile(tmpDir, "yolov8n.onnx"))
+            val otaDir = com.adventure.copilot.ai.YoloOnnxDetector.otaModelsDir(tmpDir)
+            otaDir.mkdirs()
+            val fakeOnnx = java.io.File(otaDir, "yolov8n.onnx")
+            fakeOnnx.writeBytes("test-onnx-bytes".toByteArray())
+            val resolved = com.adventure.copilot.ai.YoloOnnxDetector.resolveOtaModelFile(tmpDir, "yolov8n.onnx")
+            assertEquals(fakeOnnx.absolutePath, resolved?.absolutePath)
+            assertEquals(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                run {
+                    val abc = java.io.File(otaDir, "abc.bin")
+                    abc.writeBytes("abc".toByteArray())
+                    ServerSyncClient.sha256Hex(abc)
+                }
+            )
+            val removed = com.adventure.copilot.ai.YoloOnnxDetector.clearOtaModels(tmpDir)
+            assertEquals(2, removed)
+            assertEquals(null, com.adventure.copilot.ai.YoloOnnxDetector.resolveOtaModelFile(tmpDir, "yolov8n.onnx"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

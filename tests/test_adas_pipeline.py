@@ -746,6 +746,60 @@ class TestAdasAndSync(unittest.TestCase):
         self.assertEqual(tof_only[0].source, "HW_TOF")
         self.assertAlmostEqual(tof_only[0].dist_m, 1.40, places=2)
 
+    def test_sync_server_ota_models_manifest_and_download(self) -> None:
+        import hashlib
+        import json
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from sync_server import SyncRepository, make_handler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = os.path.join(tmp, "repo")
+            models_dir = os.path.join(fake_root, "models")
+            os.makedirs(models_dir, exist_ok=True)
+            yolo_bytes = b"ONNX_DUMMY_YOLO_V13_" * 128
+            depth_bytes = b"ONNX_DUMMY_DEPTH_384_" * 96
+            yolo_path = os.path.join(models_dir, "adventure_yolov8n.onnx")
+            depth_path = os.path.join(models_dir, "yolo26n_depth.onnx")
+            with open(yolo_path, "wb") as f:
+                f.write(yolo_bytes)
+            with open(depth_path, "wb") as f:
+                f.write(depth_bytes)
+
+            repo = SyncRepository(os.path.join(tmp, "server_data"), fake_root)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(repo))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/models", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data["ok"])
+                by_name = {m["name"]: m for m in data["models"]}
+                self.assertIn("yolov8n.onnx", by_name)
+                self.assertIn("yolo26n_depth.onnx", by_name)
+                self.assertEqual(by_name["yolov8n.onnx"]["size_bytes"], len(yolo_bytes))
+                self.assertEqual(
+                    by_name["yolov8n.onnx"]["sha256"],
+                    hashlib.sha256(yolo_bytes).hexdigest(),
+                )
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/models/yolov8n.onnx", timeout=5) as mresp:
+                    self.assertEqual(mresp.status, 200)
+                    dl = mresp.read()
+                self.assertEqual(dl, yolo_bytes)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/models/../secrets.txt", timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

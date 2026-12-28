@@ -72,7 +72,8 @@ import java.util.concurrent.Executors
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
-    private lateinit var detector: YoloOnnxDetector
+    @Volatile private lateinit var detector: YoloOnnxDetector
+    private val detectorLock = Any()
     private lateinit var voiceAlerts: VoiceAlertManager
     private lateinit var motionMonitor: MotionInattentionMonitor
     private lateinit var memoryDb: MemoryDbHelper
@@ -209,6 +210,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         setupUi()
+        refreshModelStatusBadge()
         motionMonitor.start()
         gpsSpeedMonitor.start()
         requestNeededPermissions()
@@ -396,6 +398,120 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnSyncServer.setOnClickListener {
             syncAcceptedToServer()
+        }
+
+        binding.btnUpdateModels.setOnClickListener {
+            updateModelsOta()
+        }
+
+        binding.btnResetModels.setOnClickListener {
+            resetModelsToBundledApk()
+        }
+    }
+
+    private fun refreshModelStatusBadge() {
+        val src = when {
+            detector.isUsingOtaDetector && detector.isUsingOtaDepth -> "OTA (YOLO + Depth)"
+            detector.isUsingOtaDetector -> "OTA (YOLO)"
+            detector.isUsingOtaDepth -> "OTA (Depth)"
+            else -> "APK mặc định"
+        }
+        val shaDet = prefs.getString("ota_sha_yolov8n.onnx", "")?.take(8).orEmpty()
+        val suffix = if (shaDet.isNotEmpty() && detector.isUsingOtaDetector) " • $shaDet" else ""
+        binding.tvModelStatus.text = "Model: $src (${detector.executionBackendLabel})$suffix"
+    }
+
+    private fun reloadDetectorSafely(perfBefore: com.adventure.copilot.ai.DetectorPerfMode) {
+        val newDet = YoloOnnxDetector(this).apply {
+            perfMode = perfBefore
+            thermalThrottled = isThermalHot
+        }
+        synchronized(detectorLock) {
+            val old = detector
+            detector = newDet
+            old.close()
+        }
+    }
+
+    private fun updateModelsOta() {
+        val url = binding.etServerUrl.text.toString().trim()
+        prefs.edit().putString("server_url", url).apply()
+        binding.btnUpdateModels.isEnabled = false
+        binding.btnResetModels.isEnabled = false
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val (ok, models) = ServerSyncClient.fetchModelsManifest(url)
+            if (!ok || models.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    binding.btnUpdateModels.isEnabled = true
+                    binding.btnResetModels.isEnabled = true
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Không lấy được danh sách model từ Server ($url)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                return@launch
+            }
+
+            var updatedCount = 0
+            var skippedCount = 0
+            var errorMsg = ""
+            val otaDir = YoloOnnxDetector.otaModelsDir(filesDir)
+            for (m in models) {
+                val targetFile = File(otaDir, m.name)
+                val localSha = if (targetFile.exists()) ServerSyncClient.sha256Hex(targetFile) else ""
+                if (m.sha256.isNotEmpty() && localSha.equals(m.sha256, ignoreCase = true)) {
+                    skippedCount++
+                    continue
+                }
+                val res = ServerSyncClient.downloadOtaModel(url, m, targetFile)
+                if (res.ok) {
+                    prefs.edit().putString("ota_sha_${m.name}", m.sha256).apply()
+                    updatedCount++
+                } else {
+                    errorMsg = res.message
+                    break
+                }
+            }
+
+            if (updatedCount > 0 && errorMsg.isEmpty()) {
+                val curPerf = synchronized(detectorLock) { detector.perfMode }
+                reloadDetectorSafely(curPerf)
+            }
+
+            withContext(Dispatchers.Main) {
+                binding.btnUpdateModels.isEnabled = true
+                binding.btnResetModels.isEnabled = true
+                refreshModelStatusBadge()
+                val msg = when {
+                    errorMsg.isNotEmpty() -> "Lỗi cập nhật Model OTA: $errorMsg"
+                    updatedCount > 0 -> "Đã nạp nóng $updatedCount model OTA mới (không cần cài lại APK)!"
+                    else -> "Model trên máy đã là mới nhất ($skippedCount tệp khớp SHA-256)."
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun resetModelsToBundledApk() {
+        binding.btnUpdateModels.isEnabled = false
+        binding.btnResetModels.isEnabled = false
+        lifecycleScope.launch(Dispatchers.IO) {
+            val removed = YoloOnnxDetector.clearOtaModels(filesDir)
+            prefs.edit().remove("ota_sha_yolov8n.onnx").remove("ota_sha_yolo26n_depth.onnx").apply()
+            val curPerf = synchronized(detectorLock) { detector.perfMode }
+            reloadDetectorSafely(curPerf)
+            withContext(Dispatchers.Main) {
+                binding.btnUpdateModels.isEnabled = true
+                binding.btnResetModels.isEnabled = true
+                refreshModelStatusBadge()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Đã khôi phục model gốc trong APK (xóa $removed tệp OTA)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
     }
 
@@ -725,7 +841,9 @@ class MainActivity : AppCompatActivity() {
     ) {
         lastSourceLabel = sourceLabel
         val activeFocalNorm = if (isVideoMode) 0.85f else cameraBaseFocalNorm
-        val result = detector.analyze(bitmap, dtSecOverride = dtSecOverride, baseFocalNorm = activeFocalNorm)
+        val result = synchronized(detectorLock) {
+            detector.analyze(bitmap, dtSecOverride = dtSecOverride, baseFocalNorm = activeFocalNorm)
+        }
         lastInferenceMs = result.inferenceMs
 
         val simActive = !radarBleClient.isConnected && radarSimulator.isActive()
@@ -1056,7 +1174,9 @@ class MainActivity : AppCompatActivity() {
         motionMonitor.stop()
         gpsSpeedMonitor.stop()
         voiceAlerts.release()
-        detector.close()
+        synchronized(detectorLock) {
+            detector.close()
+        }
         analysisExecutor.shutdown()
         synchronized(snapshotLock) {
             snapshotBitmap?.recycle()

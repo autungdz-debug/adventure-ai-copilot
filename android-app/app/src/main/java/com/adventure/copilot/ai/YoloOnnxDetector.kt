@@ -80,6 +80,11 @@ class YoloOnnxDetector(
     private var prevBoxHeights: List<PrevTarget> = emptyList()
 
     val executionBackendLabel: String
+    val isUsingOtaDetector: Boolean
+    val isUsingOtaDepth: Boolean
+        get() = otaDepthActive
+
+    private var otaDepthActive: Boolean = false
 
     init {
         val assetList = try {
@@ -93,20 +98,22 @@ class YoloOnnxDetector(
             else -> modelAssetName
         }
 
-        val modelFile = File(context.filesDir, resolvedAsset)
+        val bundledModelFile = File(context.filesDir, resolvedAsset)
         val expectedSize = try {
             context.assets.openFd(resolvedAsset).length
         } catch (_: Throwable) {
             -1L
         }
-        if (!modelFile.exists() || modelFile.length() == 0L || (expectedSize > 0L && modelFile.length() != expectedSize)) {
+        if (!bundledModelFile.exists() || bundledModelFile.length() == 0L || (expectedSize > 0L && bundledModelFile.length() != expectedSize)) {
             context.assets.open(resolvedAsset).use { input ->
-                modelFile.outputStream().use { output ->
+                bundledModelFile.outputStream().use { output ->
                     input.copyTo(output)
                 }
             }
         }
 
+        val otaDetectorFile = resolveOtaModelFile(context.filesDir, "yolov8n.onnx")
+            ?: resolveOtaModelFile(context.filesDir, resolvedAsset)
         val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
         val intraThreads = (cpuCores / 2).coerceIn(2, 4)
 
@@ -131,7 +138,19 @@ class YoloOnnxDetector(
             }
         }
         executionBackendLabel = backend
-        session = env.createSession(modelFile.absolutePath, opts)
+
+        var activeSession: OrtSession? = null
+        var usedOtaDet = false
+        if (otaDetectorFile != null) {
+            try {
+                activeSession = env.createSession(otaDetectorFile.absolutePath, opts)
+                usedOtaDet = true
+            } catch (_: Throwable) {
+                otaDetectorFile.delete()
+            }
+        }
+        session = activeSession ?: env.createSession(bundledModelFile.absolutePath, opts)
+        isUsingOtaDetector = usedOtaDet
         inputName = session.inputNames.first()
 
         val inferredSize = ((session.inputInfo[inputName]?.info as? TensorInfo)?.shape?.getOrNull(2)?.toInt()
@@ -153,18 +172,21 @@ class YoloOnnxDetector(
         assetList: Set<String>,
         intraThreads: Int
     ) {
-        if (DEPTH_ASSET_NAME !in assetList) return
+        val otaDepthFile = resolveOtaModelFile(context.filesDir, DEPTH_ASSET_NAME)
+        if (otaDepthFile == null && DEPTH_ASSET_NAME !in assetList) return
         try {
-            val depthFile = File(context.filesDir, DEPTH_ASSET_NAME)
-            val expectedSize = try {
-                context.assets.openFd(DEPTH_ASSET_NAME).length
-            } catch (_: Throwable) {
-                -1L
-            }
-            if (!depthFile.exists() || depthFile.length() == 0L || (expectedSize > 0L && depthFile.length() != expectedSize)) {
-                context.assets.open(DEPTH_ASSET_NAME).use { input ->
-                    depthFile.outputStream().use { output ->
-                        input.copyTo(output)
+            val bundledDepthFile = File(context.filesDir, DEPTH_ASSET_NAME)
+            if (DEPTH_ASSET_NAME in assetList) {
+                val expectedSize = try {
+                    context.assets.openFd(DEPTH_ASSET_NAME).length
+                } catch (_: Throwable) {
+                    -1L
+                }
+                if (!bundledDepthFile.exists() || bundledDepthFile.length() == 0L || (expectedSize > 0L && bundledDepthFile.length() != expectedSize)) {
+                    context.assets.open(DEPTH_ASSET_NAME).use { input ->
+                        bundledDepthFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
                     }
                 }
             }
@@ -184,13 +206,27 @@ class YoloOnnxDetector(
                 } catch (_: Throwable) {
                 }
             }
-            val dSession = env.createSession(depthFile.absolutePath, depthOpts)
-            val dInName = dSession.inputNames.first()
-            val inferredDepthSize = ((dSession.inputInfo[dInName]?.info as? TensorInfo)?.shape?.getOrNull(2)?.toInt()
+            var dSession: OrtSession? = null
+            var usedOtaDepth = false
+            if (otaDepthFile != null) {
+                try {
+                    dSession = env.createSession(otaDepthFile.absolutePath, depthOpts)
+                    usedOtaDepth = true
+                } catch (_: Throwable) {
+                    otaDepthFile.delete()
+                }
+            }
+            if (dSession == null && bundledDepthFile.exists()) {
+                dSession = env.createSession(bundledDepthFile.absolutePath, depthOpts)
+            }
+            val finalDepthSession = dSession ?: return
+            otaDepthActive = usedOtaDepth
+            val dInName = finalDepthSession.inputNames.first()
+            val inferredDepthSize = ((finalDepthSession.inputInfo[dInName]?.info as? TensorInfo)?.shape?.getOrNull(2)?.toInt()
                 ?: 256).let { if (it in 128..640) it else 256 }
             val dArea = inferredDepthSize * inferredDepthSize
 
-            depthSession = dSession
+            depthSession = finalDepthSession
             depthInputName = dInName
             depthInputSize = inferredDepthSize
             depthTensorShape = longArrayOf(1, 3, inferredDepthSize.toLong(), inferredDepthSize.toLong())
@@ -798,9 +834,29 @@ class YoloOnnxDetector(
         val hRatio: Float
     )
 
-    private companion object {
+    companion object {
         const val DEPTH_ASSET_NAME = "yolo26n_depth.onnx"
-        val LETTERBOX_BG = Color.rgb(114, 114, 114)
-        const val INV_255 = 1f / 255f
+        const val OTA_DIR_NAME = "ota_models"
+        private const val LETTERBOX_BG = 0xFF727272.toInt()
+        private const val INV_255 = 1f / 255f
+
+        fun otaModelsDir(filesDir: File): File = File(filesDir, OTA_DIR_NAME)
+
+        fun resolveOtaModelFile(filesDir: File, fileName: String): File? {
+            val cleanName = File(fileName).name
+            if (cleanName.isBlank()) return null
+            val candidate = File(otaModelsDir(filesDir), cleanName)
+            return if (candidate.isFile && candidate.length() > 0L) candidate else null
+        }
+
+        fun clearOtaModels(filesDir: File): Int {
+            val dir = otaModelsDir(filesDir)
+            if (!dir.isDirectory) return 0
+            var removed = 0
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.delete()) removed++
+            }
+            return removed
+        }
     }
 }

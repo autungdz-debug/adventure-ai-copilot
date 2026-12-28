@@ -6,15 +6,25 @@ import com.adventure.copilot.memory.MemoryEntry
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 data class SyncUploadResult(
     val ok: Boolean,
     val serverId: Long = 0L,
     val message: String = ""
+)
+
+data class OtaModelInfo(
+    val name: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val updatedAt: String,
+    val url: String
 )
 
 object ServerSyncClient {
@@ -198,6 +208,144 @@ object ServerSyncClient {
                 SyncUploadResult(false, message = "HTTP $code: $body")
             }
         } catch (t: Throwable) {
+            SyncUploadResult(false, message = t.message ?: t.javaClass.simpleName)
+        }
+    }
+
+    fun sha256Hex(file: File): String {
+        if (!file.exists() || file.length() <= 0L) return ""
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(65536)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun parseModelsManifestJson(body: String): List<OtaModelInfo> {
+        val arrStart = body.indexOf("\"models\"")
+        if (arrStart < 0) return emptyList()
+        val bracketStart = body.indexOf('[', arrStart)
+        if (bracketStart < 0) return emptyList()
+        val bracketEnd = body.lastIndexOf(']')
+        if (bracketEnd <= bracketStart) return emptyList()
+
+        val list = mutableListOf<OtaModelInfo>()
+        val objRegex = Regex("\\{([^{}]*)\\}")
+        val strField = { block: String, key: String ->
+            Regex("\"$key\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").find(block)?.groupValues?.get(1)
+                ?.replace("\\/", "/")
+                ?.replace("\\\"", "\"")
+                ?.trim()
+                .orEmpty()
+        }
+        val longField = { block: String, key: String ->
+            Regex("\"$key\"\\s*:\\s*(\\d+)").find(block)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        }
+
+        val arraySlice = body.substring(bracketStart + 1, bracketEnd)
+        for (match in objRegex.findAll(arraySlice)) {
+            val block = match.groupValues[1]
+            val name = strField(block, "name")
+            if (name.isEmpty()) continue
+            list.add(
+                OtaModelInfo(
+                    name = name,
+                    sizeBytes = longField(block, "size_bytes"),
+                    sha256 = strField(block, "sha256").lowercase(),
+                    updatedAt = strField(block, "updated_at"),
+                    url = strField(block, "url").ifEmpty { "/models/$name" }
+                )
+            )
+        }
+        return list
+    }
+
+    fun fetchModelsManifest(rawBaseUrl: String): Pair<Boolean, List<OtaModelInfo>> {
+        val baseUrl = normalizeBaseUrl(rawBaseUrl)
+        if (baseUrl.isEmpty()) return false to emptyList()
+        return try {
+            val conn = (URL("$baseUrl/api/models").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4000
+                readTimeout = 6000
+            }
+            val code = conn.responseCode
+            val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+            conn.disconnect()
+            if (code in 200..299) {
+                true to parseModelsManifestJson(body)
+            } else {
+                false to emptyList()
+            }
+        } catch (_: Throwable) {
+            false to emptyList()
+        }
+    }
+
+    fun downloadOtaModel(
+        rawBaseUrl: String,
+        model: OtaModelInfo,
+        targetFile: File
+    ): SyncUploadResult {
+        val baseUrl = normalizeBaseUrl(rawBaseUrl)
+        if (baseUrl.isEmpty()) return SyncUploadResult(false, message = "Thiếu URL Server")
+        val endpoint = if (model.url.startsWith("http://") || model.url.startsWith("https://")) {
+            model.url
+        } else {
+            val suffix = if (model.url.startsWith("/")) model.url else "/${model.url}"
+            "$baseUrl$suffix"
+        }
+
+        targetFile.parentFile?.mkdirs()
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        return try {
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 7000
+                readTimeout = 30000
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return SyncUploadResult(false, message = "HTTP $code khi tải ${model.name}")
+            }
+            val buf = ByteArray(65536)
+            conn.inputStream.use { input ->
+                FileOutputStream(tmpFile).use { out ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+            }
+            conn.disconnect()
+
+            if (model.sizeBytes > 0L && tmpFile.length() != model.sizeBytes) {
+                tmpFile.delete()
+                return SyncUploadResult(false, message = "Sai kích thước ${model.name}")
+            }
+            if (model.sha256.isNotEmpty()) {
+                val actualHash = sha256Hex(tmpFile)
+                if (!actualHash.equals(model.sha256, ignoreCase = true)) {
+                    tmpFile.delete()
+                    return SyncUploadResult(false, message = "Sai SHA-256 ${model.name}")
+                }
+            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+            SyncUploadResult(true, message = "Đã cập nhật ${model.name}")
+        } catch (t: Throwable) {
+            tmpFile.delete()
             SyncUploadResult(false, message = t.message ?: t.javaClass.simpleName)
         }
     }

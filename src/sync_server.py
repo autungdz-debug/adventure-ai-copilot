@@ -5,6 +5,7 @@ import base64
 from contextlib import closing
 import csv
 from datetime import datetime
+import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html
@@ -22,12 +23,15 @@ from urllib.parse import parse_qs, urlparse
 class SyncRepository:
     """Thread-safe SQLite + image storage for synced driving memories."""
 
+    ALLOWED_OTA_MODELS = ("yolov8n.onnx", "yolo26n_depth.onnx")
+
     def __init__(self, data_dir: str, root_dir: str) -> None:
         self.data_dir = os.path.abspath(data_dir)
         self.root_dir = os.path.abspath(root_dir)
         self.images_dir = os.path.join(self.data_dir, "images")
         os.makedirs(self.images_dir, exist_ok=True)
         self.db_path = os.path.join(self.data_dir, "server_memories.db")
+        self._model_hash_cache: Dict[str, Tuple[int, int, str]] = {}
         self._init_db()
 
     def _connect(self):
@@ -472,6 +476,66 @@ class SyncRepository:
             ])
         return buf.getvalue()
 
+    def _candidate_model_paths(self, model_name: str) -> List[str]:
+        models_dir = os.path.join(self.root_dir, "models")
+        assets_dir = os.path.join(self.root_dir, "android-app", "app", "src", "main", "assets")
+        if model_name == "yolov8n.onnx":
+            return [
+                os.path.join(models_dir, "adventure_yolov8n.onnx"),
+                os.path.join(models_dir, "yolov8n.onnx"),
+                os.path.join(assets_dir, "yolov8n.onnx"),
+            ]
+        if model_name == "yolo26n_depth.onnx":
+            return [
+                os.path.join(models_dir, "yolo26n_depth.onnx"),
+                os.path.join(assets_dir, "yolo26n_depth.onnx"),
+            ]
+        return []
+
+    def resolve_ota_model_path(self, filename: str) -> Optional[str]:
+        clean_name = os.path.basename(filename.strip())
+        if clean_name != filename.strip() or clean_name not in self.ALLOWED_OTA_MODELS:
+            return None
+        for cand in self._candidate_model_paths(clean_name):
+            if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                return cand
+        return None
+
+    def _file_sha256(self, file_path: str) -> str:
+        st = os.stat(file_path)
+        cached = self._model_hash_cache.get(file_path)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        h = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        digest = h.hexdigest()
+        self._model_hash_cache[file_path] = (st.st_mtime_ns, st.st_size, digest)
+        return digest
+
+    def list_ota_models(self) -> List[Dict[str, Any]]:
+        result: List[Dict[str, Any]] = []
+        for name in self.ALLOWED_OTA_MODELS:
+            fpath = self.resolve_ota_model_path(name)
+            if not fpath:
+                continue
+            st = os.stat(fpath)
+            result.append(
+                {
+                    "name": name,
+                    "size_bytes": int(st.st_size),
+                    "sha256": self._file_sha256(fpath),
+                    "updated_at": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    "source_path": os.path.relpath(fpath, self.root_dir).replace("\\", "/"),
+                    "url": f"/models/{name}",
+                }
+            )
+        return result
+
 
 def make_handler(repo: SyncRepository):
     class SyncRequestHandler(BaseHTTPRequestHandler):
@@ -523,6 +587,34 @@ def make_handler(repo: SyncRepository):
                     HTTPStatus.OK,
                     {"status": "ok", "service": "adventure-copilot-sync", **st},
                 )
+                return
+
+            if path == "/api/models":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "models": repo.list_ota_models()},
+                )
+                return
+
+            if path.startswith("/models/"):
+                raw_name = path[len("/models/"):]
+                fpath = repo.resolve_ota_model_path(raw_name)
+                if not fpath or not os.path.exists(fpath):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Model not found"})
+                    return
+                size = os.path.getsize(fpath)
+                sha256_hex = repo._file_sha256(fpath)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.send_header("X-Model-Sha256", sha256_hex)
+                self.end_headers()
+                with open(fpath, "rb") as f:
+                    while True:
+                        chunk = f.read(262144)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
                 return
 
             if path == "/api/memories":
@@ -634,6 +726,11 @@ def make_handler(repo: SyncRepository):
 def render_dashboard_html(repo: SyncRepository) -> str:
     st = repo.stats()
     ft = repo.field_trip_summary()
+    ota_models = repo.list_ota_models()
+    ota_summary = " | ".join(
+        f"{html.escape(m['name'])} ({m['size_bytes'] / (1024 * 1024):.1f}MB, {m['sha256'][:8]})"
+        for m in ota_models
+    ) or "Chưa có file ONNX"
     field_events = repo.list_field_events(limit=60)
     items = repo.list_memories()
 
@@ -738,6 +835,7 @@ def render_dashboard_html(repo: SyncRepository) -> str:
         <span>TP: {ft['tp_count']} | FP: {ft['fp_count']} | Trễ/Lọt: {ft['late_count']}</span>
         <span>Precision thực địa: {prec_str} | Recall*: {rec_str}</span>
         <span>Max: {ft['max_speed_kmh']} km/h | AI TB: {ft['avg_inference_ms']}ms ({ft['avg_fps']} fps)</span>
+        <span>OTA Models: {ota_summary}</span>
       </div>
     </div>
     <div style="display:flex; gap:8px; flex-wrap:wrap;">
