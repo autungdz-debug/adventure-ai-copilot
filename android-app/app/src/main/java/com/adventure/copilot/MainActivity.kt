@@ -10,7 +10,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
-import android.location.LocationManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -18,6 +19,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.util.Size
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -43,11 +45,16 @@ import com.adventure.copilot.ai.YoloOnnxDetector
 import com.adventure.copilot.audio.VoiceAlertManager
 import com.adventure.copilot.camera.ExternalCameraHelper
 import com.adventure.copilot.databinding.ActivityMainBinding
+import com.adventure.copilot.memory.FieldTelemetryLogger
 import com.adventure.copilot.memory.MemoryDbHelper
 import com.adventure.copilot.memory.MemoryEntry
 import com.adventure.copilot.sensor.RadarBleClient
+import com.adventure.copilot.sensor.RadarRangeMode
+import com.adventure.copilot.sensor.RadarScenarioSimulator
 import com.adventure.copilot.sensor.RadarTarget
 import com.adventure.copilot.sensor.SensorFusionEngine
+import com.adventure.copilot.sensor.SimScenario
+import com.adventure.copilot.sensors.GpsSpeedMonitor
 import com.adventure.copilot.sensors.MotionInattentionMonitor
 import com.adventure.copilot.service.CopilotForegroundService
 import com.adventure.copilot.sync.ServerSyncClient
@@ -69,8 +76,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var voiceAlerts: VoiceAlertManager
     private lateinit var motionMonitor: MotionInattentionMonitor
     private lateinit var memoryDb: MemoryDbHelper
+    private lateinit var fieldLogger: FieldTelemetryLogger
     private lateinit var memoryAdapter: MemoryAdapter
     private lateinit var radarBleClient: RadarBleClient
+    private lateinit var gpsSpeedMonitor: GpsSpeedMonitor
+    private val radarSimulator = RadarScenarioSimulator()
 
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private var videoTestJob: Job? = null
@@ -85,6 +95,7 @@ class MainActivity : AppCompatActivity() {
     private val snapshotLock = Any()
     private var snapshotBitmap: Bitmap? = null
     @Volatile private var lastResult: AnalysisResult? = null
+    @Volatile private var cameraBaseFocalNorm: Float = 0.85f
     @Volatile private var lastSourceLabel = "Camera"
 
     @Volatile private var latestHwTargets: List<RadarTarget> = emptyList()
@@ -113,6 +124,11 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
+        if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        ) {
+            gpsSpeedMonitor.start()
+        }
         if (grants[Manifest.permission.CAMERA] == true) {
             startCamera()
         } else {
@@ -147,7 +163,9 @@ class MainActivity : AppCompatActivity() {
         detector = YoloOnnxDetector(this)
         voiceAlerts = VoiceAlertManager(this)
         motionMonitor = MotionInattentionMonitor(this)
+        gpsSpeedMonitor = GpsSpeedMonitor(this)
         memoryDb = MemoryDbHelper(this)
+        fieldLogger = FieldTelemetryLogger(this)
         memoryAdapter = MemoryAdapter(
             onItemClick = { entry -> showMemoryPreview(entry) },
             onAcceptClick = { entry ->
@@ -192,6 +210,7 @@ class MainActivity : AppCompatActivity() {
 
         setupUi()
         motionMonitor.start()
+        gpsSpeedMonitor.start()
         requestNeededPermissions()
         refreshMemoryCount()
         if (isStandaloneDashcamMode || intent?.getBooleanExtra("from_standalone_boot", false) == true) {
@@ -253,6 +272,29 @@ class MainActivity : AppCompatActivity() {
             } else {
                 connectBleRadarWithPermissions()
             }
+        }
+
+        binding.btnSimRadar.setOnClickListener {
+            val next = radarSimulator.cycleScenario()
+            binding.btnSimRadar.text = next.labelVi
+            if (next != SimScenario.OFF) {
+                radarStatusText = "Sim: ${next.name}"
+                if (!isSpectralMode) {
+                    isSpectralMode = true
+                    applySpectralLayoutMode()
+                }
+            } else {
+                radarStatusText = if (radarBleClient.isConnected) "BLE Đã nối" else "Camera"
+            }
+            Toast.makeText(this, next.labelVi, Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnFieldTagFp.setOnClickListener {
+            markRiderFieldTag("FP")
+        }
+
+        binding.btnFieldTagLate.setOnClickListener {
+            markRiderFieldTag("LATE")
         }
 
         binding.btnToggleAudio.setOnClickListener {
@@ -364,20 +406,23 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch(Dispatchers.IO) {
             val pending = memoryDb.getAcceptedUnsyncedMemories()
-            if (pending.isEmpty()) {
+            val pendingLogs = fieldLogger.getUnsyncedEvents()
+            if (pending.isEmpty() && pendingLogs.isEmpty()) {
                 withContext(Dispatchers.Main) {
                     binding.btnSyncServer.isEnabled = true
-                    Toast.makeText(this@MainActivity, "Hãy bấm 'Duyệt ĐẠT' hoặc 'Báo giả' trên mục cần đồng bộ trước", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "Chưa có mục duyệt ĐẠT/Báo giả hoặc log thực địa mới", Toast.LENGTH_LONG).show()
                 }
                 return@launch
             }
             val appVer = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "1.1.0"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.0"
             } catch (_: Throwable) {
-                "1.1.0"
+                "1.2.0"
             }
+            val devModel = Build.MODEL ?: "Android"
             var okCount = 0
             var failCount = 0
+            var logOkCount = 0
             var lastErr = ""
             for (entry in pending) {
                 val res = ServerSyncClient.uploadMemory(url, entry, appVer)
@@ -390,12 +435,22 @@ class MainActivity : AppCompatActivity() {
                     lastErr = res.message
                 }
             }
+            if (pendingLogs.isNotEmpty()) {
+                val logRes = ServerSyncClient.uploadFieldEvents(url, pendingLogs, devModel, appVer)
+                if (logRes.ok) {
+                    fieldLogger.markEventsSynced(pendingLogs.map { it.id })
+                    logOkCount = pendingLogs.size
+                } else {
+                    failCount++
+                    lastErr = logRes.message
+                }
+            }
             withContext(Dispatchers.Main) {
                 binding.btnSyncServer.isEnabled = true
                 val msg = if (failCount == 0) {
-                    "Đã đồng bộ $okCount mục lên Server!"
+                    "Đã đồng bộ $okCount ảnh + $logOkCount log thực địa!"
                 } else {
-                    "Đồng bộ xong: $okCount OK, $failCount lỗi ($lastErr)"
+                    "Đồng bộ: $okCount ảnh, $logOkCount log OK, $failCount lỗi ($lastErr)"
                 }
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                 loadRecallResults(binding.etSearchRecall.text.toString())
@@ -456,6 +511,7 @@ class MainActivity : AppCompatActivity() {
         if (needed.isNotEmpty()) {
             permissionLauncher.launch(needed.toTypedArray())
         } else {
+            gpsSpeedMonitor.start()
             startCamera()
         }
     }
@@ -535,6 +591,7 @@ class MainActivity : AppCompatActivity() {
                     preview,
                     analysis
                 )
+                cameraBaseFocalNorm = queryCameraBaseFocalNorm(if (useExternalCamera) ExternalCameraHelper.findExternalCamera2Id(this) else null)
             } catch (e: Exception) {
                 if (useExternalCamera) {
                     useExternalCamera = false
@@ -624,7 +681,7 @@ class MainActivity : AppCompatActivity() {
                         withContext(Dispatchers.Main) {
                             binding.videoFrameView.setImageBitmap(frame)
                         }
-                        processBitmapFrame(frame, lastSourceLabel, fitCenterMode = true)
+                        processBitmapFrame(frame, lastSourceLabel, fitCenterMode = true, dtSecOverride = stepMs / 1000f)
                     }
                     posMs += stepMs
                 }
@@ -638,18 +695,75 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun processBitmapFrame(bitmap: Bitmap, sourceLabel: String, fitCenterMode: Boolean) {
+    private fun queryCameraBaseFocalNorm(targetCameraId: String?): Float {
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return 0.85f
+            val camId = targetCameraId ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            } ?: return 0.85f
+            val chars = cm.getCameraCharacteristics(camId)
+            val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            val phys = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val fMm = focals?.firstOrNull() ?: return 0.85f
+            val sensorDiagMm = if (phys != null && phys.width > 0f && phys.height > 0f) {
+                kotlin.math.sqrt((phys.width * phys.height).toDouble()).toFloat()
+            } else {
+                return 0.85f
+            }
+            if (sensorDiagMm <= 0f) 0.85f else (fMm / sensorDiagMm).coerceIn(0.60f, 1.25f)
+        } catch (_: Throwable) {
+            0.85f
+        }
+    }
+
+    private fun processBitmapFrame(
+        bitmap: Bitmap,
+        sourceLabel: String,
+        fitCenterMode: Boolean,
+        dtSecOverride: Float? = null
+    ) {
         lastSourceLabel = sourceLabel
-        val result = detector.analyze(bitmap)
+        val activeFocalNorm = if (isVideoMode) 0.85f else cameraBaseFocalNorm
+        val result = detector.analyze(bitmap, dtSecOverride = dtSecOverride, baseFocalNorm = activeFocalNorm)
         lastInferenceMs = result.inferenceMs
+
+        val simActive = !radarBleClient.isConnected && radarSimulator.isActive()
+        val effectiveHwConnected = radarBleClient.isConnected || simActive
+        val effectiveHwTargets = if (radarBleClient.isConnected) {
+            latestHwTargets
+        } else if (simActive) {
+            radarSimulator.currentTargets()
+        } else {
+            emptyList()
+        }
+        val rangeMode = when {
+            radarBleClient.isConnected -> RadarRangeMode.LD2450_SHORT
+            simActive && radarSimulator.scenario == SimScenario.HIGHWAY_100M -> RadarRangeMode.SIM_77GHZ_LONG
+            simActive -> RadarRangeMode.LD2450_SHORT
+            else -> RadarRangeMode.AUTO
+        }
+        val gpsFix = !isVideoMode && gpsSpeedMonitor.isFixFresh()
+        val egoSpeedMps = if (gpsFix) gpsSpeedMonitor.speedMps else 8.33f
+        val egoSpeedKmh = if (gpsFix) gpsSpeedMonitor.speedKmh() else 30
+
         val fusion = SensorFusionEngine.fuse(
             cameraResult = result,
-            hwTargets = latestHwTargets,
-            hwConnected = radarBleClient.isConnected
+            hwTargets = effectiveHwTargets,
+            hwConnected = effectiveHwConnected,
+            egoSpeedMps = egoSpeedMps,
+            hasGpsFix = gpsFix,
+            rangeMode = rangeMode
         )
 
+        val updatedDetections = if (effectiveHwConnected && effectiveHwTargets.isNotEmpty()) {
+            SensorFusionEngine.propagateFusedDetections(result.detections, fusion.targets)
+        } else {
+            result.detections
+        }
         val fusedResult = result.copy(
             overallRisk = fusion.fusedRisk,
+            detections = updatedDetections,
             nearestMeters = fusion.nearestMeters ?: result.nearestMeters,
             far100mWarning = fusion.fusedRisk == RiskLevel.CAUTION &&
                 (fusion.far100mWarning || result.far100mWarning) &&
@@ -668,6 +782,25 @@ class MainActivity : AppCompatActivity() {
             inattention = inattention,
             scenicPan = scenicPan,
             gpsProvider = ::getBestGpsLabelCached
+        )
+
+        val objectsCsv = fusedResult.detections.map { it.label }.distinct().sorted().joinToString(",").ifEmpty { "none" }
+        val radarSourceTag = when {
+            radarBleClient.isConnected -> "BLE_LD2450"
+            simActive -> "SIM_${radarSimulator.scenario.name}"
+            else -> "CAM_ONLY"
+        }
+        fieldLogger.logFrameThrottled(
+            latitude = gpsSpeedMonitor.latitude,
+            longitude = gpsSpeedMonitor.longitude,
+            speedKmh = if (gpsFix) egoSpeedKmh else 0,
+            riskLevel = fusion.fusedRisk,
+            nearestMeters = fusedResult.nearestMeters,
+            ttcSeconds = fusion.minTtcSeconds,
+            fogScore = result.fogScore,
+            inferenceMs = result.inferenceMs,
+            objectsCsv = objectsCsv,
+            radarSource = radarSourceTag
         )
 
         if (fusion.fusedRisk == RiskLevel.DANGER) {
@@ -689,6 +822,8 @@ class MainActivity : AppCompatActivity() {
         val usbStatus = getUsbStatusCached()
         val fps = if (result.inferenceMs > 0) (1000f / result.inferenceMs) else 0f
         val nearestTxt = fusedResult.nearestMeters?.let { "${"%.1f".format(it)}m" } ?: "--"
+        val ttcTxt = if (fusion.minTtcSeconds < 90f) "${"%.1f".format(fusion.minTtcSeconds)}s" else "--"
+        val speedTxt = if (gpsFix) "${egoSpeedKmh}km/h" else "MP4/NoGPS"
         val thermalSuffix = if (isThermalHot) " | Nóng máy!" else ""
         val gyroSuffix = if (!motionMonitor.hasGyroscope) " | NoGyro" else ""
 
@@ -701,11 +836,13 @@ class MainActivity : AppCompatActivity() {
 
             val (bannerText, bannerColor) = when {
                 fusion.fusedRisk == RiskLevel.DANGER ->
-                    "NGUY HIỂM: VẬT CẢN GẦN ($nearestTxt)!" to Color.rgb(244, 67, 54)
+                    "NGUY HIỂM: VẬT CẢN GẦN ($nearestTxt | TTC $ttcTxt)!" to Color.rgb(244, 67, 54)
                 fusedResult.far100mWarning && fusion.fusedRisk == RiskLevel.CAUTION ->
                     "CẢNH BÁO SỚM 100M: PHÁT HIỆN TỪ XA ($nearestTxt)" to Color.rgb(255, 167, 38)
                 fusion.fusedRisk == RiskLevel.CAUTION ->
-                    "CHÚ Ý: VẬT CẢN PHÍA TRƯỚC ($nearestTxt)" to Color.rgb(255, 193, 7)
+                    "CHÚ Ý: VẬT CẢN PHÍA TRƯỚC ($nearestTxt | TTC $ttcTxt)" to Color.rgb(255, 193, 7)
+                fusion.stationarySuppressed ->
+                    "ĐANG DỪNG ($speedTxt): TẠM ẨN CẢNH BÁO TĨNH" to Color.rgb(129, 199, 132)
                 else ->
                     "AN TOÀN: ĐƯỜNG THÔNG THOÁNG (QUÉT 100M)" to Color.rgb(76, 175, 80)
             }
@@ -713,14 +850,15 @@ class MainActivity : AppCompatActivity() {
             binding.tvRiskBanner.setTextColor(bannerColor)
 
             binding.tvTelemetry.text =
-                "AI: ${result.inferenceMs}ms (${"%.0f".format(fps)}fps) | Gần: $nearestTxt | Sương: ${"%.2f".format(result.fogScore)} | $radarStatusText | $usbStatus$thermalSuffix$gyroSuffix"
+                "AI: ${result.inferenceMs}ms (${"%.0f".format(fps)}fps) | $speedTxt | Gần: $nearestTxt | TTC: $ttcTxt | Sương: ${"%.2f".format(result.fogScore)} | $radarStatusText | $usbStatus$thermalSuffix$gyroSuffix"
 
             val notes = mutableListOf<String>()
             if (result.isFoggy) notes.add("Sương mù dày")
             if (inattention) notes.add("Xoay đầu quá lâu!")
             if (saved != null) notes.add("Đã lưu: ${saved.eventType}")
+            if (simActive) notes.add(radarSimulator.scenario.labelVi)
             binding.tvWarningDetail.text =
-                if (notes.isEmpty()) "Mục tiêu: ${fusion.targets.size} • ${detector.executionBackendLabel}" else notes.joinToString(" • ")
+                if (notes.isEmpty()) "Mục tiêu: ${fusion.targets.size} • ${detector.executionBackendLabel} • Phím Âm: Gắn cờ FP/LATE" else notes.joinToString(" • ")
 
             if (saved != null) refreshMemoryCount()
         }
@@ -809,26 +947,56 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("MissingPermission")
     private fun getBestGpsLabelCached(): String {
+        val liveLabel = gpsSpeedMonitor.gpsLabel()
+        if (gpsSpeedMonitor.hasGpsFix) {
+            cachedGpsLabel = liveLabel
+            return cachedGpsLabel
+        }
         val now = System.currentTimeMillis()
         if (now - lastGpsCheckMs < 5000L) return cachedGpsLabel
         lastGpsCheckMs = now
-        val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (!hasFine) {
-            cachedGpsLabel = "GPS: Chưa cấp quyền"
-            return cachedGpsLabel
-        }
-        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: run {
-            cachedGpsLabel = "GPS: N/A"
-            return cachedGpsLabel
-        }
-        val loc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-            ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        cachedGpsLabel = if (loc == null) {
-            "GPS: Đang dò"
-        } else {
-            "GPS: ${"%.4f".format(loc.latitude)}, ${"%.4f".format(loc.longitude)}"
-        }
+        cachedGpsLabel = liveLabel
         return cachedGpsLabel
+    }
+
+    private fun markRiderFieldTag(label: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            fieldLogger.tagFieldEvent(
+                label = label,
+                latitude = gpsSpeedMonitor.latitude,
+                longitude = gpsSpeedMonitor.longitude,
+                speedKmh = gpsSpeedMonitor.speedKmh()
+            )
+            val summary = fieldLogger.getCurrentSummary()
+            withContext(Dispatchers.Main) {
+                val spoken = when (label) {
+                    "FP" -> "Đã đánh dấu báo giả"
+                    "LATE" -> "Đã đánh dấu bỏ lọt"
+                    else -> "Đã đánh dấu báo đúng"
+                }
+                voiceAlerts.speakWarning("field_tag", spoken, 1200L)
+                Toast.makeText(
+                    this@MainActivity,
+                    "$spoken (TP:${summary.tpCount} FP:${summary.fpCount} Trễ:${summary.lateCount})",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshMemoryCount()
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (binding.driveContainer.visibility == View.VISIBLE && isAiRunning) {
+            if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                markRiderFieldTag("FP")
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+                markRiderFieldTag("LATE")
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun loadRecallResults(query: String) {
@@ -845,9 +1013,10 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             val count = memoryDb.countAll()
             val readySync = memoryDb.countReadyToSync()
+            val fieldStats = fieldLogger.getCurrentSummary()
             withContext(Dispatchers.Main) {
                 binding.btnTabRecall.text = "Second Brain ($count)"
-                binding.btnSyncServer.text = "Đồng bộ ($readySync)"
+                binding.btnSyncServer.text = "Đồng bộ (${readySync + fieldStats.unsyncedCount})"
             }
         }
     }
@@ -877,6 +1046,7 @@ class MainActivity : AppCompatActivity() {
         if (isAiRunning) {
             motionMonitor.start()
         }
+        gpsSpeedMonitor.start()
     }
 
     override fun onDestroy() {
@@ -884,6 +1054,7 @@ class MainActivity : AppCompatActivity() {
         videoTestJob?.cancel()
         radarBleClient.disconnect()
         motionMonitor.stop()
+        gpsSpeedMonitor.stop()
         voiceAlerts.release()
         detector.close()
         analysisExecutor.shutdown()

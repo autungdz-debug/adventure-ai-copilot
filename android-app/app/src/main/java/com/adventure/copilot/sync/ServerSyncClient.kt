@@ -1,6 +1,7 @@
 package com.adventure.copilot.sync
 
 import android.util.Base64
+import com.adventure.copilot.memory.FieldTripEvent
 import com.adventure.copilot.memory.MemoryEntry
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -107,6 +108,92 @@ object ServerSyncClient {
                 val json = JSONObject(body)
                 val sid = json.optLong("server_id", 0L)
                 SyncUploadResult(true, serverId = sid, message = "Đã đồng bộ #$sid")
+            } else {
+                SyncUploadResult(false, message = "HTTP $code: $body")
+            }
+        } catch (t: Throwable) {
+            SyncUploadResult(false, message = t.message ?: t.javaClass.simpleName)
+        }
+    }
+
+    private fun escapeJson(raw: String): String {
+        val sb = StringBuilder(raw.length + 8)
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    fun buildFieldEventsPayloadJson(
+        events: List<FieldTripEvent>,
+        deviceModel: String,
+        appVersion: String
+    ): String {
+        val sb = StringBuilder(256 + events.size * 192)
+        sb.append("{\"device_model\":\"").append(escapeJson(deviceModel))
+            .append("\",\"app_version\":\"").append(escapeJson(appVersion))
+            .append("\",\"events\":[")
+        events.forEachIndexed { idx, ev ->
+            if (idx > 0) sb.append(',')
+            sb.append('{')
+                .append("\"client_event_id\":").append(ev.id)
+                .append(",\"session_id\":\"").append(escapeJson(ev.sessionId)).append('"')
+                .append(",\"timestamp_ms\":").append(ev.timestampMs)
+                .append(",\"latitude\":").append(ev.latitude)
+                .append(",\"longitude\":").append(ev.longitude)
+                .append(",\"speed_kmh\":").append(ev.speedKmh)
+                .append(",\"risk_level\":\"").append(escapeJson(ev.riskLevel)).append('"')
+                .append(",\"nearest_meters\":").append(ev.nearestMeters)
+                .append(",\"ttc_seconds\":").append(ev.ttcSeconds)
+                .append(",\"fog_score\":").append(ev.fogScore)
+                .append(",\"inference_ms\":").append(ev.inferenceMs)
+                .append(",\"objects_csv\":\"").append(escapeJson(ev.objectsCsv)).append('"')
+                .append(",\"radar_source\":\"").append(escapeJson(ev.radarSource)).append('"')
+                .append(",\"user_label\":\"").append(escapeJson(ev.userLabel)).append('"')
+                .append('}')
+        }
+        sb.append("]}")
+        return sb.toString()
+    }
+
+    fun uploadFieldEvents(
+        rawBaseUrl: String,
+        events: List<FieldTripEvent>,
+        deviceModel: String,
+        appVersion: String
+    ): SyncUploadResult {
+        val baseUrl = normalizeBaseUrl(rawBaseUrl)
+        if (baseUrl.isEmpty()) return SyncUploadResult(false, message = "Thiếu URL Server")
+        if (events.isEmpty()) return SyncUploadResult(true, message = "Không có log mới")
+
+        return try {
+            val payload = buildFieldEventsPayloadJson(events, deviceModel, appVersion)
+            val conn = (URL("$baseUrl/api/field-trips/events").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 7000
+                readTimeout = 10000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payload)
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.let { BufferedReader(InputStreamReader(it)).use { r -> r.readText() } } ?: ""
+            conn.disconnect()
+
+            if (code in 200..299) {
+                val json = JSONObject(body)
+                val inserted = json.optInt("inserted", events.size)
+                SyncUploadResult(true, serverId = inserted.toLong(), message = "Đã gửi $inserted log thực địa")
             } else {
                 SyncUploadResult(false, message = "HTTP $code: $body")
             }

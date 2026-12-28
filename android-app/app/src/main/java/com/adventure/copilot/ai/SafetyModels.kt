@@ -22,7 +22,9 @@ data class DetectionBox(
     val normRect: RectF,
     val risk: RiskLevel,
     val inCorridor: Boolean,
-    val distanceMeters: Float = 0f
+    val distanceMeters: Float = 0f,
+    val relativeSpeedMps: Float = 0f,
+    val distanceSource: String = "GEO_CAL"
 )
 
 data class AnalysisResult(
@@ -32,7 +34,10 @@ data class AnalysisResult(
     val detections: List<DetectionBox>,
     val inferenceMs: Long,
     val nearestMeters: Float? = null,
-    val far100mWarning: Boolean = false
+    val far100mWarning: Boolean = false,
+    val depthMap: FloatArray? = null,
+    val depthWidth: Int = 0,
+    val depthHeight: Int = 0
 )
 
 object SafetyCorridorEvaluator {
@@ -65,10 +70,11 @@ object SafetyCorridorEvaluator {
 
     private val HAZARD_LABELS = setOf(
         "person", "bicycle", "motorcycle", "car", "bus", "truck",
-        "cat", "dog", "horse", "sheep", "cow", "road_obstacle"
+        "cat", "dog", "horse", "sheep", "cow",
+        "traffic cone", "road barrier", "bollard", "pothole", "rock", "road_obstacle"
     )
 
-    private val REAL_HEIGHT_METERS: Map<String, Float> = mapOf(
+    val REAL_HEIGHT_METERS: Map<String, Float> = mapOf(
         "person" to 1.65f,
         "bicycle" to 1.35f,
         "motorcycle" to 1.35f,
@@ -82,7 +88,38 @@ object SafetyCorridorEvaluator {
         "cow" to 1.50f,
         "traffic light" to 0.80f,
         "stop sign" to 0.75f,
+        "traffic sign" to 0.75f,
+        "road sign" to 0.75f,
+        "traffic cone" to 0.70f,
+        "road barrier" to 1.00f,
+        "bollard" to 0.90f,
+        "pothole" to 0.50f,
+        "rock" to 0.75f,
         "road_obstacle" to 1.00f
+    )
+
+    val REAL_WIDTH_METERS: Map<String, Float> = mapOf(
+        "person" to 0.52f,
+        "bicycle" to 0.65f,
+        "motorcycle" to 0.78f,
+        "car" to 1.78f,
+        "bus" to 2.50f,
+        "truck" to 2.35f,
+        "cat" to 0.25f,
+        "dog" to 0.32f,
+        "horse" to 0.65f,
+        "sheep" to 0.45f,
+        "cow" to 0.75f,
+        "traffic light" to 0.32f,
+        "stop sign" to 0.75f,
+        "traffic sign" to 0.75f,
+        "road sign" to 0.75f,
+        "traffic cone" to 0.36f,
+        "road barrier" to 1.50f,
+        "bollard" to 0.22f,
+        "pothole" to 0.90f,
+        "rock" to 0.85f,
+        "road_obstacle" to 0.85f
     )
 
     fun estimateDistanceMeters(label: String, hRatio: Float, focalNorm: Float = 0.85f): Float {
@@ -148,9 +185,16 @@ object SafetyCorridorEvaluator {
         val ny1 = top
         val ny2 = bottom
         if (ny2 >= 0.95f && ny1 >= 0.38f && nw >= 0.72f) return true
-        if ((label == "motorcycle" || label == "bicycle") &&
-            ny2 >= 0.96f && ny1 >= 0.50f && nw >= 0.55f
+        if ((label == "motorcycle" || label == "bicycle" || label == "train" || label == "person") &&
+            ny2 >= 0.96f && ny1 >= 0.50f && nw >= 0.50f
         ) {
+            return true
+        }
+        if (ny2 >= 0.94f && ny1 >= 0.48f && (left <= 0.04f || right >= 0.96f) && nw >= 0.24f) {
+            return true
+        }
+        val cx = 0.5f * (left + right)
+        if (ny2 >= 0.93f && ny1 >= 0.65f && nw >= 0.40f && cx in 0.25f..0.75f) {
             return true
         }
         return false
@@ -175,14 +219,16 @@ object SafetyCorridorEvaluator {
     fun evaluateRiskDetailed(
         label: String,
         normRect: RectF,
-        loomingRate: Float = 0f
+        loomingRate: Float = 0f,
+        overrideDistanceMeters: Float? = null
     ): RiskOutcome = evaluateRiskCoords(
         label = label,
         left = normRect.left,
         top = normRect.top,
         right = normRect.right,
         bottom = normRect.bottom,
-        loomingRate = loomingRate
+        loomingRate = loomingRate,
+        overrideDistanceMeters = overrideDistanceMeters
     )
 
     fun evaluateRiskCoords(
@@ -191,12 +237,14 @@ object SafetyCorridorEvaluator {
         top: Float,
         right: Float,
         bottom: Float,
-        loomingRate: Float = 0f
+        loomingRate: Float = 0f,
+        overrideDistanceMeters: Float? = null
     ): RiskOutcome {
         val cx = (left + right) * 0.5f
         val by = bottom
         val hRatio = max(0f, bottom - top)
-        val distM = estimateDistanceMeters(label, hRatio)
+        val distM = overrideDistanceMeters?.coerceIn(1.5f, 130.0f)
+            ?: estimateDistanceMeters(label, hRatio)
 
         val inDanger = pointInPolygon(DANGER_POLY, cx, by)
         val inCaution = pointInPolygon(CAUTION_POLY, cx, by)
@@ -243,8 +291,42 @@ object SafetyCorridorEvaluator {
         }
     }
 
+    private fun patchFogScore(lum: FloatArray, w: Int, rowStart: Int, rowEnd: Int): Float {
+        if (rowEnd <= rowStart + 2 || w <= 2) return 0f
+        var sum = 0.0
+        var sumSq = 0.0
+        val count = (rowEnd - rowStart) * w
+        for (row in rowStart until rowEnd) {
+            val rowOff = row * w
+            for (col in 0 until w) {
+                val y = lum[rowOff + col].toDouble()
+                sum += y
+                sumSq += y * y
+            }
+        }
+        var edgeHits = 0
+        for (row in (rowStart + 1) until (rowEnd - 1)) {
+            val rowOff = row * w
+            for (col in 1 until w - 1) {
+                val idx = rowOff + col
+                val gx = abs(lum[idx + 1] - lum[idx - 1])
+                val gy = abs(lum[idx + w] - lum[idx - w])
+                if (gx + gy > 30f) edgeHits++
+            }
+        }
+        val mean = sum / count
+        val std = sqrt(max(0.0, (sumSq / count) - (mean * mean)))
+        val edgeDenom = max(1, (rowEnd - rowStart - 2) * (w - 2))
+        val edgeDensity = edgeHits.toDouble() / edgeDenom
+
+        val lowContrast = max(0f, min(1f, ((55.0 - std) / 35.0).toFloat()))
+        val lowEdges = max(0f, min(1f, ((0.09 - edgeDensity) / 0.07).toFloat()))
+        val brightHaze = max(0f, min(1f, ((mean - 110.0) / 90.0).toFloat()))
+        return 0.50f * lowContrast + 0.35f * lowEdges + 0.15f * brightHaze
+    }
+
     /**
-     * Zero-allocation fog estimation reusing caller-owned 64x64 buffers.
+     * Zero-allocation fog estimation reusing caller-owned 64x64 buffers (full frame + horizon band).
      */
     fun computeFogScoreFast(
         bitmap: Bitmap,
@@ -261,39 +343,18 @@ object SafetyCorridorEvaluator {
         smallCanvas.drawBitmap(bitmap, srcRect, dstRect, null)
         smallBmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        var sum = 0.0
-        var sumSq = 0.0
-        var edgeHits = 0
-
         for (i in pixels.indices) {
             val p = pixels[i]
             val r = (p shr 16) and 0xFF
             val g = (p shr 8) and 0xFF
             val b = p and 0xFF
-            val y = 0.299f * r + 0.587f * g + 0.114f * b
-            lum[i] = y
-            sum += y
-            sumSq += y * y
+            lum[i] = 0.299f * r + 0.587f * g + 0.114f * b
         }
 
-        for (row in 1 until h - 1) {
-            val rowOff = row * w
-            for (col in 1 until w - 1) {
-                val idx = rowOff + col
-                val gx = abs(lum[idx + 1] - lum[idx - 1])
-                val gy = abs(lum[idx + w] - lum[idx - w])
-                if (gx + gy > 30f) edgeHits++
-            }
-        }
-
-        val n = pixels.size.toDouble()
-        val mean = sum / n
-        val std = sqrt(max(0.0, (sumSq / n) - (mean * mean)))
-        val edgeDensity = edgeHits.toDouble() / ((w - 2) * (h - 2))
-
-        val lowContrast = max(0f, min(1f, ((55.0 - std) / 35.0).toFloat()))
-        val lowEdges = max(0f, min(1f, ((0.10 - edgeDensity) / 0.08).toFloat()))
-        val brightHaze = max(0f, min(1f, ((mean - 115.0) / 85.0).toFloat()))
-        return 0.50f * lowContrast + 0.35f * lowEdges + 0.15f * brightHaze
+        val fullScore = patchFogScore(lum, w, 0, h)
+        val bandStart = (0.15f * h).toInt().coerceIn(0, h - 3)
+        val bandEnd = (0.55f * h).toInt().coerceIn(bandStart + 3, h)
+        val bandScore = patchFogScore(lum, w, bandStart, bandEnd)
+        return max(fullScore, bandScore)
     }
 }

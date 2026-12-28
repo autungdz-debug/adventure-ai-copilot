@@ -101,9 +101,12 @@ class RadarBleClient(
         }
     }
 
+    private var servicesDiscovered = false
+
     @SuppressLint("MissingPermission")
     private fun connectDevice(device: BluetoothDevice) {
         onStatusChanged(false, "Đang kết nối ${device.name ?: "Radar"}...")
+        servicesDiscovered = false
         gatt?.close()
         gatt = device.connectGatt(context, false, gattCallback)
     }
@@ -113,12 +116,25 @@ class RadarBleClient(
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 isConnected = true
+                servicesDiscovered = false
                 onStatusChanged(true, "Đã nối Radar BLE")
-                g.discoverServices()
+                if (!g.requestMtu(185)) {
+                    servicesDiscovered = true
+                    g.discoverServices()
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 isConnected = false
+                servicesDiscovered = false
                 onStatusChanged(false, "Mất kết nối Radar BLE")
                 onTargetsReceived(emptyList())
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (!servicesDiscovered) {
+                servicesDiscovered = true
+                g.discoverServices()
             }
         }
 

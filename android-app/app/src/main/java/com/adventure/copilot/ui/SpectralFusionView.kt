@@ -81,13 +81,18 @@ class SpectralFusionView @JvmOverloads constructor(
         smallCanvas.drawBitmap(bitmap, srcRect, dstRect, null)
         smallBitmap.getPixels(pixels, 0, sw, 0, 0, sw, sh)
 
+        val depthArr = analysis.depthMap
+        val dW = analysis.depthWidth
+        val dH = analysis.depthHeight
+        val hasRealDepth = depthArr != null && dW > 0 && dH > 0 && depthArr.size >= dW * dH
+
         var count = 0
         for (row in (sh / 6) until (sh - 2)) {
             val vNorm = row.toFloat() / sh
             val zNorm = (1f - vNorm).coerceIn(0.02f, 1f)
-            val worldZ = 1.5f + zNorm * 108.5f
-            val closeness = 1f - (worldZ / 110f)
+            val fallbackWorldZ = 1.5f + zNorm * 108.5f
             val rowOff = row * sw
+            val dRow = if (hasRealDepth) ((vNorm * dH).toInt().coerceIn(0, dH - 1)) * dW else 0
             for (col in 0 until sw) {
                 val p = pixels[rowOff + col]
                 val r = (p shr 16) and 0xFF
@@ -95,6 +100,14 @@ class SpectralFusionView @JvmOverloads constructor(
                 val b = p and 0xFF
                 val luma = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
 
+                val worldZ = if (hasRealDepth) {
+                    val dCol = ((col.toFloat() / sw) * dW).toInt().coerceIn(0, dW - 1)
+                    val dVal = depthArr!![dRow + dCol]
+                    if (dVal.isFinite() && dVal in 1.2f..32.0f) dVal else fallbackWorldZ
+                } else {
+                    fallbackWorldZ
+                }
+                val closeness = (1f - (worldZ / 110f)).coerceIn(0f, 1f)
                 val xNorm = (col.toFloat() / sw) - 0.5f
                 val worldX = xNorm * (worldZ * 0.90f)
                 val specVal = (closeness * 0.78f + luma * 0.22f).coerceIn(0f, 1f)
