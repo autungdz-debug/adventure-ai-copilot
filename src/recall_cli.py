@@ -1,6 +1,7 @@
 """Simple Smart Recall CLI to query captured driving/adventure memories."""
 
 import argparse
+from contextlib import closing
 import os
 import sqlite3
 
@@ -12,7 +13,7 @@ def search_memories(db_path: str, query: str) -> None:
         return
 
     terms = [t.strip().lower() for t in query.split() if t.strip()]
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         rows = conn.execute(
             """
             SELECT video_name, timestamp_sec, event_type, risk_level, fog_score,

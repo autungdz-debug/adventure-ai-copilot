@@ -72,7 +72,10 @@ def run_live_stream(
 
         display_img = hud
         if visualizer is not None:
-            display_img, _ = visualizer.render_fusion_frame(frame, hud, analysis)
+            pre_depth = getattr(analyzer, "last_depth_map", None)
+            display_img, _ = visualizer.render_fusion_frame(
+                frame, hud, analysis, precomputed_depth_map=pre_depth
+            )
 
         # Resize preview if very tall portrait video so it fits nicely on laptop screens
         h, w = display_img.shape[:2]

@@ -87,4 +87,9 @@ def is_ego_mount_box(
     if ny2 >= 0.94 and ny1 >= 0.48 and (nx1 <= 0.04 or nx2 >= 0.96) and nw >= 0.24:
         return True
 
+    # Bottom-center rider helmet / scooter dashboard glued to lower edge
+    cx = 0.5 * (nx1 + nx2)
+    if ny2 >= 0.93 and ny1 >= 0.65 and nw >= 0.40 and 0.25 <= cx <= 0.75:
+        return True
+
     return False

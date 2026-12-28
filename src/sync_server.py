@@ -3,10 +3,12 @@
 import argparse
 import base64
 from contextlib import closing
+import csv
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html
+import io
 import json
 import os
 import re
@@ -56,6 +58,31 @@ class SyncRepository:
                     image_filename TEXT NOT NULL,
                     received_at TEXT NOT NULL,
                     UNIQUE(device_model, client_memory_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS field_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_model TEXT NOT NULL,
+                    app_version TEXT NOT NULL,
+                    client_event_id INTEGER NOT NULL,
+                    session_id TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    latitude REAL NOT NULL,
+                    longitude REAL NOT NULL,
+                    speed_kmh INTEGER NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    nearest_meters REAL NOT NULL,
+                    ttc_seconds REAL NOT NULL,
+                    fog_score REAL NOT NULL,
+                    inference_ms INTEGER NOT NULL,
+                    objects_csv TEXT NOT NULL,
+                    radar_source TEXT NOT NULL,
+                    user_label TEXT NOT NULL DEFAULT 'AUTO',
+                    received_at TEXT NOT NULL,
+                    UNIQUE(device_model, session_id, client_event_id)
                 )
                 """
             )
@@ -242,6 +269,209 @@ class SyncRepository:
             "backgrounds_dir": bg_dir,
         }
 
+    def upsert_field_events(self, payload: Dict[str, Any]) -> Dict[str, int]:
+        device_model = str(payload.get("device_model", "UnknownAndroid")).strip() or "UnknownAndroid"
+        app_version = str(payload.get("app_version", "1.2.0")).strip() or "1.2.0"
+        events = payload.get("events", [])
+        if not isinstance(events, list):
+            raise ValueError("events must be a list")
+
+        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        inserted = 0
+        updated = 0
+        with self._connect() as conn:
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                client_eid = int(ev.get("client_event_id", 0))
+                session_id = str(ev.get("session_id", "trip_default")).strip() or "trip_default"
+                timestamp_ms = int(ev.get("timestamp_ms", int(datetime.now().timestamp() * 1000)))
+                lat = float(ev.get("latitude", 0.0))
+                lon = float(ev.get("longitude", 0.0))
+                speed_kmh = int(ev.get("speed_kmh", 0))
+                risk_level = str(ev.get("risk_level", "SAFE"))
+                nearest_m = float(ev.get("nearest_meters", -1.0))
+                ttc_s = float(ev.get("ttc_seconds", 99.0))
+                fog_score = float(ev.get("fog_score", 0.0))
+                inf_ms = int(ev.get("inference_ms", 0))
+                objects_csv = str(ev.get("objects_csv", "none"))
+                radar_src = str(ev.get("radar_source", "CAM_ONLY"))
+                user_label = str(ev.get("user_label", "AUTO")).upper()
+                if user_label not in ("AUTO", "TP", "FP", "LATE"):
+                    user_label = "AUTO"
+
+                existing = conn.execute(
+                    """
+                    SELECT id FROM field_events
+                    WHERE device_model = ? AND session_id = ? AND client_event_id = ?
+                    """,
+                    (device_model, session_id, client_eid),
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        """
+                        UPDATE field_events
+                        SET app_version = ?, timestamp_ms = ?, latitude = ?, longitude = ?,
+                            speed_kmh = ?, risk_level = ?, nearest_meters = ?, ttc_seconds = ?,
+                            fog_score = ?, inference_ms = ?, objects_csv = ?, radar_source = ?,
+                            user_label = ?, received_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            app_version, timestamp_ms, lat, lon, speed_kmh, risk_level,
+                            nearest_m, ttc_s, fog_score, inf_ms, objects_csv, radar_src,
+                            user_label, now_iso, existing["id"],
+                        ),
+                    )
+                    updated += 1
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO field_events (
+                            device_model, app_version, client_event_id, session_id,
+                            timestamp_ms, latitude, longitude, speed_kmh, risk_level,
+                            nearest_meters, ttc_seconds, fog_score, inference_ms,
+                            objects_csv, radar_source, user_label, received_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            device_model, app_version, client_eid, session_id,
+                            timestamp_ms, lat, lon, speed_kmh, risk_level,
+                            nearest_m, ttc_s, fog_score, inf_ms,
+                            objects_csv, radar_src, user_label, now_iso,
+                        ),
+                    )
+                    inserted += 1
+            conn.commit()
+        return {"inserted": inserted, "updated": updated}
+
+    def update_field_event_label(self, event_id: int, label: str) -> bool:
+        norm = label.strip().upper()
+        if norm not in ("AUTO", "TP", "FP", "LATE"):
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE field_events SET user_label = ? WHERE id = ?",
+                (norm, event_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def list_field_events(self, session_id: str = "", limit: int = 200) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            if session_id:
+                rows = conn.execute(
+                    "SELECT * FROM field_events WHERE session_id = ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM field_events ORDER BY timestamp_ms DESC, id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def field_trip_summary(self, session_id: str = "") -> Dict[str, Any]:
+        with self._connect() as conn:
+            where = "WHERE session_id = ?" if session_id else ""
+            params: Tuple[Any, ...] = (session_id,) if session_id else ()
+            rows = conn.execute(
+                f"SELECT * FROM field_events {where} ORDER BY timestamp_ms ASC, id ASC",
+                params,
+            ).fetchall()
+            sessions = [
+                r["session_id"]
+                for r in conn.execute(
+                    "SELECT DISTINCT session_id FROM field_events ORDER BY session_id DESC"
+                ).fetchall()
+            ]
+
+        total = len(rows)
+        alerts = 0
+        tp = 0
+        fp = 0
+        late = 0
+        max_speed = 0
+        inf_values: List[int] = []
+        route_points: List[Dict[str, Any]] = []
+
+        for r in rows:
+            risk = r["risk_level"]
+            lbl = r["user_label"]
+            if risk in ("CAUTION", "DANGER"):
+                alerts += 1
+            if lbl == "TP":
+                tp += 1
+            elif lbl == "FP":
+                fp += 1
+            elif lbl == "LATE":
+                late += 1
+            spd = int(r["speed_kmh"])
+            if spd > max_speed:
+                max_speed = spd
+            inf = int(r["inference_ms"])
+            if inf > 0:
+                inf_values.append(inf)
+            lat = float(r["latitude"])
+            lon = float(r["longitude"])
+            if abs(lat) > 0.0001 or abs(lon) > 0.0001:
+                route_points.append(
+                    {
+                        "lat": lat,
+                        "lon": lon,
+                        "speed_kmh": spd,
+                        "risk": risk,
+                        "label": lbl,
+                    }
+                )
+
+        avg_inf = round(sum(inf_values) / len(inf_values), 1) if inf_values else 0.0
+        avg_fps = round(1000.0 / avg_inf, 1) if avg_inf > 0 else 0.0
+        precision_pct = round(100.0 * tp / (tp + fp), 1) if (tp + fp) > 0 else None
+        recall_pct = round(100.0 * tp / (tp + late), 1) if (tp + late) > 0 else None
+
+        return {
+            "sessions": sessions,
+            "selected_session": session_id,
+            "total_events": total,
+            "alerts_count": alerts,
+            "tp_count": tp,
+            "fp_count": fp,
+            "late_count": late,
+            "precision_pct": precision_pct,
+            "recall_proxy_pct": recall_pct,
+            "max_speed_kmh": max_speed,
+            "avg_inference_ms": avg_inf,
+            "avg_fps": avg_fps,
+            "route_points": route_points[-400:],
+        }
+
+    def export_field_csv(self, session_id: str = "") -> str:
+        with self._connect() as conn:
+            if session_id:
+                rows = conn.execute(
+                    "SELECT * FROM field_events WHERE session_id = ? ORDER BY timestamp_ms ASC",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM field_events ORDER BY timestamp_ms ASC").fetchall()
+
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "id", "session_id", "device_model", "timestamp_ms", "latitude", "longitude",
+            "speed_kmh", "risk_level", "nearest_meters", "ttc_seconds", "fog_score",
+            "inference_ms", "objects_csv", "radar_source", "user_label", "received_at",
+        ])
+        for r in rows:
+            writer.writerow([
+                r["id"], r["session_id"], r["device_model"], r["timestamp_ms"],
+                r["latitude"], r["longitude"], r["speed_kmh"], r["risk_level"],
+                r["nearest_meters"], r["ttc_seconds"], r["fog_score"], r["inference_ms"],
+                r["objects_csv"], r["radar_source"], r["user_label"], r["received_at"],
+            ])
+        return buf.getvalue()
+
 
 def make_handler(repo: SyncRepository):
     class SyncRequestHandler(BaseHTTPRequestHandler):
@@ -300,6 +530,28 @@ def make_handler(repo: SyncRepository):
                 self._send_json(HTTPStatus.OK, {"items": repo.list_memories(acc), "stats": repo.stats()})
                 return
 
+            if path == "/api/field-trips":
+                sid = qs.get("session_id", [""])[0]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "summary": repo.field_trip_summary(sid),
+                        "events": repo.list_field_events(sid, limit=200),
+                    },
+                )
+                return
+
+            if path == "/api/field-trips/export-csv":
+                sid = qs.get("session_id", [""])[0]
+                csv_data = repo.export_field_csv(sid).encode("utf-8-sig")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="field_trip_report.csv"')
+                self.send_header("Content-Length", str(len(csv_data)))
+                self.end_headers()
+                self.wfile.write(csv_data)
+                return
+
             if path.startswith("/images/"):
                 fname = os.path.basename(path[len("/images/"):])
                 fpath = os.path.join(repo.images_dir, fname)
@@ -355,6 +607,25 @@ def make_handler(repo: SyncRepository):
                 self._send_json(HTTPStatus.OK, {"ok": True, **res})
                 return
 
+            if path == "/api/field-trips/events":
+                try:
+                    payload = self._read_json_body()
+                    res = repo.upsert_field_events(payload)
+                    self._send_json(HTTPStatus.CREATED, {"ok": True, **res})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            fm = re.match(r"^/api/field-trips/events/(\d+)/label$", path)
+            if fm:
+                try:
+                    payload = self._read_json_body()
+                    ok = repo.update_field_event_label(int(fm.group(1)), str(payload.get("user_label", "")))
+                    self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": ok})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     return SyncRequestHandler
@@ -362,7 +633,39 @@ def make_handler(repo: SyncRepository):
 
 def render_dashboard_html(repo: SyncRepository) -> str:
     st = repo.stats()
+    ft = repo.field_trip_summary()
+    field_events = repo.list_field_events(limit=60)
     items = repo.list_memories()
+
+    prec_str = f"{ft['precision_pct']}%" if ft["precision_pct"] is not None else "--"
+    rec_str = f"{ft['recall_proxy_pct']}%" if ft["recall_proxy_pct"] is not None else "--"
+    route_json = json.dumps(ft["route_points"], ensure_ascii=False)
+
+    event_rows = []
+    for ev in field_events[:25]:
+        dist_s = f"{ev['nearest_meters']:.1f}m" if ev["nearest_meters"] > 0 else "--"
+        ttc_s = f"{ev['ttc_seconds']:.1f}s" if ev["ttc_seconds"] < 90 else "--"
+        event_rows.append(
+            f"""
+            <tr>
+              <td>#{ev['id']}</td>
+              <td>{html.escape(ev['session_id'])}</td>
+              <td>{ev['speed_kmh']} km/h</td>
+              <td><span class="badge risk-{html.escape(ev['risk_level'])}">{html.escape(ev['risk_level'])}</span></td>
+              <td>{dist_s} / {ttc_s}</td>
+              <td>{html.escape(ev['objects_csv'])}</td>
+              <td>{html.escape(ev['radar_source'])}</td>
+              <td><span class="badge lbl-{html.escape(ev['user_label'])}">{html.escape(ev['user_label'])}</span></td>
+              <td>
+                <button class="mini" onclick="tagField({ev['id']}, 'TP')">TP</button>
+                <button class="mini reject" onclick="tagField({ev['id']}, 'FP')">FP</button>
+                <button class="mini warn" onclick="tagField({ev['id']}, 'LATE')">LATE</button>
+              </td>
+            </tr>
+            """
+        )
+    events_html = "\n".join(event_rows) if event_rows else "<tr><td colspan='9'>Chưa có log thực địa từ điện thoại.</td></tr>"
+
     cards = []
     for it in items[:100]:
         img_tag = (
@@ -394,49 +697,131 @@ def render_dashboard_html(repo: SyncRepository) -> str:
 <html lang="vi">
 <head>
   <meta charset="utf-8"/>
-  <title>Adventure AI Copilot - Server Nghiệm Thu</title>
+  <title>Adventure AI Copilot - Trung Tâm Nghiệm Thu Thực Địa</title>
   <style>
     body {{ font-family: system-ui, sans-serif; background: #0f1218; color: #e8ecf4; margin: 0; padding: 20px; }}
     .top {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }}
-    .stats span {{ background: #1d2230; padding: 6px 12px; border-radius: 8px; margin-right: 8px; font-size: 13px; }}
+    .stats span {{ background: #1d2230; padding: 6px 12px; border-radius: 8px; margin-right: 8px; display:inline-block; margin-top:4px; font-size: 13px; }}
+    .panel {{ background: #151922; border: 1px solid #2b3245; border-radius: 10px; padding: 14px; margin-bottom: 18px; }}
+    .field-grid {{ display: grid; grid-template-columns: 340px 1fr; gap: 14px; align-items: start; }}
+    @media (max-width: 900px) {{ .field-grid {{ grid-template-columns: 1fr; }} }}
+    canvas#routeCanvas {{ width: 100%; height: 220px; background: #0b0d13; border-radius: 8px; border: 1px solid #262d3f; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
+    th, td {{ padding: 6px 8px; border-bottom: 1px solid #252b3b; text-align: left; }}
     .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }}
     .card {{ background: #171b24; border: 1px solid #2b3245; border-radius: 10px; overflow: hidden; }}
     .card img {{ width: 100%; height: 190px; object-fit: cover; background: #000; }}
     .meta {{ padding: 12px; }}
     .badge {{ display: inline-block; padding: 2px 8px; border-radius: 5px; font-size: 11px; font-weight: 700; margin-right: 4px; }}
-    .ACCEPTED {{ background: #1b5e20; color: #c8e6c9; }}
-    .PENDING {{ background: #4a3c12; color: #ffe082; }}
-    .REJECTED {{ background: #7f1d1d; color: #fecaca; }}
+    .ACCEPTED, .lbl-TP {{ background: #1b5e20; color: #c8e6c9; }}
+    .PENDING, .lbl-AUTO {{ background: #4a3c12; color: #ffe082; }}
+    .REJECTED, .lbl-FP {{ background: #7f1d1d; color: #fecaca; }}
+    .lbl-LATE {{ background: #6a1b9a; color: #f3e5f5; }}
     .risk-DANGER {{ background: #b71c1c; color: #fff; }}
     .risk-CAUTION {{ background: #e65100; color: #fff; }}
     .risk-SAFE {{ background: #2e7d32; color: #fff; }}
+    .risk-LATE_MANUAL {{ background: #6a1b9a; color: #fff; }}
     button {{ background: #2563eb; color: #fff; border: none; padding: 7px 12px; border-radius: 6px; cursor: pointer; font-weight: 600; }}
     button.reject {{ background: #b91c1c; }}
+    button.warn {{ background: #7e22ce; }}
+    button.mini {{ padding: 3px 7px; font-size: 11px; margin-right: 2px; }}
     .actions {{ margin-top: 10px; display: flex; gap: 8px; }}
   </style>
 </head>
 <body>
   <div class="top">
     <div>
-      <h2 style="margin:0;">Adventure AI Copilot — Server Nghiệm Thu Dữ Liệu</h2>
+      <h2 style="margin:0;">Adventure AI Copilot — Trung Tâm Nghiệm Thu Thực Địa & Dữ Liệu</h2>
       <div class="stats" style="margin-top:8px;">
-        <span>Tổng: {st['total']}</span>
-        <span>Đã nghiệm thu: {st['accepted']}</span>
-        <span>Chờ duyệt: {st['pending']}</span>
-        <span>Báo giả: {st['rejected']}</span>
+        <span>Ảnh: {st['total']} (Đạt: {st['accepted']} / Giả: {st['rejected']})</span>
+        <span>Log thực địa: {ft['total_events']}</span>
+        <span>TP: {ft['tp_count']} | FP: {ft['fp_count']} | Trễ/Lọt: {ft['late_count']}</span>
+        <span>Precision thực địa: {prec_str} | Recall*: {rec_str}</span>
+        <span>Max: {ft['max_speed_kmh']} km/h | AI TB: {ft['avg_inference_ms']}ms ({ft['avg_fps']} fps)</span>
       </div>
     </div>
-    <div>
-      <button onclick="exportDataset()">Xuất dữ liệu vào Dataset YOLO</button>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <button onclick="window.location='/api/field-trips/export-csv'">Tải CSV Thực Địa (KH&CN)</button>
+      <button onclick="exportDataset()">Xuất Ảnh vào Dataset YOLO</button>
     </div>
   </div>
+
+  <div class="panel">
+    <h3 style="margin-top:0;">Bản Đồ Lộ Trình GPS & Bảng Đánh Giá Báo Đúng / Báo Giả / Bỏ Lọt</h3>
+    <div class="field-grid">
+      <div>
+        <canvas id="routeCanvas" width="340" height="220"></canvas>
+        <small style="color:#9aa4ba;">Xanh: An toàn • Vàng: Chú ý • Đỏ: Nguy hiểm • Tím: Bỏ lọt/Trễ</small>
+      </div>
+      <div style="overflow-x:auto; max-height:240px;">
+        <table>
+          <thead><tr><th>ID</th><th>Chuyến</th><th>Tốc độ</th><th>Mức</th><th>Gần / TTC</th><th>Đối tượng</th><th>Nguồn</th><th>Nhãn</th><th>Gán</th></tr></thead>
+          <tbody>{events_html}</tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <div class="grid">{cards_html}</div>
   <script>
+    const routePoints = {route_json};
+    (function drawRoute() {{
+      const cv = document.getElementById('routeCanvas');
+      if (!cv) return;
+      const ctx = cv.getContext('2d');
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      if (!routePoints.length) {{
+        ctx.fillStyle = '#8a94a8';
+        ctx.font = '13px system-ui';
+        ctx.fillText('Chưa có tọa độ GPS thực địa', 70, 115);
+        return;
+      }}
+      let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+      for (const p of routePoints) {{
+        if (p.lat < minLat) minLat = p.lat;
+        if (p.lat > maxLat) maxLat = p.lat;
+        if (p.lon < minLon) minLon = p.lon;
+        if (p.lon > maxLon) maxLon = p.lon;
+      }}
+      const spanLat = Math.max(0.0005, maxLat - minLat);
+      const spanLon = Math.max(0.0005, maxLon - minLon);
+      const pad = 20;
+      const toXY = (p) => [
+        pad + ((p.lon - minLon) / spanLon) * (cv.width - pad * 2),
+        cv.height - pad - ((p.lat - minLat) / spanLat) * (cv.height - pad * 2)
+      ];
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      routePoints.forEach((p, idx) => {{
+        const [x, y] = toXY(p);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }});
+      ctx.stroke();
+      for (const p of routePoints) {{
+        const [x, y] = toXY(p);
+        ctx.fillStyle = p.label === 'LATE' ? '#a855f7'
+          : (p.risk === 'DANGER' ? '#ef4444'
+          : (p.risk === 'CAUTION' ? '#f59e0b' : '#22c55e'));
+        ctx.beginPath();
+        ctx.arc(x, y, p.risk === 'SAFE' ? 2.5 : 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }}
+    }})();
+
     async function review(id, status) {{
       await fetch('/api/memories/' + id + '/review', {{
         method: 'POST',
         headers: {{'Content-Type': 'application/json'}},
         body: JSON.stringify({{acceptance_status: status}})
+      }});
+      location.reload();
+    }}
+    async function tagField(id, label) {{
+      await fetch('/api/field-trips/events/' + id + '/label', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{user_label: label}})
       }});
       location.reload();
     }}

@@ -91,7 +91,9 @@ def _detect_visual_prompt_obstacles(
             if is_ego_mount_box(fx1, fy1, fx2, fy2, w, h, label=ROAD_OBSTACLE_NAME):
                 continue
             if sem_verifier is not None and sem_mask is not None:
-                ok_sem, _ = sem_verifier.verify_box(sem_mask, int(fx1), int(fy1), int(fx2), int(fy2), ROAD_OBSTACLE_NAME, bconf)
+                ok_sem, _ = sem_verifier.verify_box(
+                    sem_mask, int(fx1), int(fy1), int(fx2), int(fy2), ROAD_OBSTACLE_NAME, bconf, frame_w=w, frame_h=h
+                )
                 if not ok_sem:
                     continue
             bw = max(0.0, min(1.0, (fx2 - fx1) / w))
@@ -192,7 +194,9 @@ def _export_pseudo_labels(
                     continue
 
             if sem_verifier is not None and sem_mask is not None:
-                ok_sem, _ = sem_verifier.verify_box(sem_mask, int(x1), int(y1), int(x2), int(y2), label, conf)
+                ok_sem, _ = sem_verifier.verify_box(
+                    sem_mask, int(x1), int(y1), int(x2), int(y2), label, conf, frame_w=w, frame_h=h
+                )
                 if not ok_sem:
                     sem_suppressed += 1
                     continue
@@ -220,11 +224,24 @@ def _import_external_samples(
     external_dir: str,
     dataset_dir: str,
     val_ratio: float = 0.2,
+    names_map: Optional[Dict[int, str]] = None,
+    teacher=None,
+    sem_verifier=None,
 ) -> Dict[str, int]:
-    """Import pre-labeled images (.jpg/.png + .txt) and background images (backgrounds/)."""
-    stats = {"external_labeled": 0, "external_backgrounds": 0}
+    """Import backgrounds/, labeled_images/+labels/, and server_accepted/ (from Sync Server)."""
+    stats = {"external_labeled": 0, "external_backgrounds": 0, "external_server_accepted": 0}
     if not os.path.isdir(external_dir):
         return stats
+
+    name_to_id: Dict[str, int] = {}
+    if names_map:
+        for cid, cname in names_map.items():
+            name_to_id[str(cname).strip().lower()] = int(cid)
+    name_to_id.setdefault(ROAD_OBSTACLE_NAME, ROAD_OBSTACLE_ID)
+
+    # Ensure output split dirs exist
+    for sub in ("images/train", "images/val", "labels/train", "labels/val"):
+        os.makedirs(os.path.join(dataset_dir, sub), exist_ok=True)
 
     # 1. Background negative samples (no obstacles -> empty .txt)
     bg_dir = os.path.join(external_dir, "backgrounds")
@@ -260,6 +277,97 @@ def _import_external_samples(
             shutil.copy2(img_path, os.path.join(dataset_dir, "images", split, f"{stem}{ext}"))
             shutil.copy2(txt_candidate, os.path.join(dataset_dir, "labels", split, f"{stem}.txt"))
             stats["external_labeled"] += 1
+
+    # 3. Accepted field captures exported from Sync Server (server_accepted/accepted_manifest.json)
+    srv_dir = os.path.join(external_dir, "server_accepted")
+    manifest_path = os.path.join(srv_dir, "accepted_manifest.json")
+    if os.path.isdir(srv_dir) and os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as mf:
+                manifest_items = json.load(mf)
+        except Exception:
+            manifest_items = []
+        if not isinstance(manifest_items, list):
+            manifest_items = []
+
+        for idx, item in enumerate(manifest_items):
+            if not isinstance(item, dict):
+                continue
+            img_name = str(item.get("image_filename") or "").strip()
+            if not img_name:
+                continue
+            img_path = os.path.join(srv_dir, img_name)
+            if not os.path.exists(img_path):
+                continue
+
+            yolo_lines: List[str] = []
+            raw_dets = item.get("detections_json", "[]")
+            try:
+                dets = json.loads(raw_dets) if isinstance(raw_dets, str) else raw_dets
+            except Exception:
+                dets = []
+
+            if isinstance(dets, list):
+                for d in dets:
+                    if not isinstance(d, dict):
+                        continue
+                    lbl = str(d.get("label", "")).strip().lower()
+                    cid = name_to_id.get(lbl)
+                    if cid is None:
+                        continue
+                    x1 = max(0.0, min(1.0, float(d.get("x1", 0.0))))
+                    y1 = max(0.0, min(1.0, float(d.get("y1", 0.0))))
+                    x2 = max(0.0, min(1.0, float(d.get("x2", 0.0))))
+                    y2 = max(0.0, min(1.0, float(d.get("y2", 0.0))))
+                    bw = x2 - x1
+                    bh = y2 - y1
+                    if bw <= 0.006 or bh <= 0.006:
+                        continue
+                    cx = x1 + bw * 0.5
+                    cy = y1 + bh * 0.5
+                    yolo_lines.append(f"{cid} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+
+            # Fallback to teacher auto-label if phone sent an image with empty detections_json
+            if not yolo_lines and teacher is not None:
+                img_bgr = cv2.imread(img_path)
+                if img_bgr is not None:
+                    ih, iw = img_bgr.shape[:2]
+                    sem_mask = sem_verifier.predict_mask(img_bgr) if sem_verifier is not None else None
+                    res = teacher.predict(img_bgr, imgsz=640, conf=0.35, verbose=False)[0]
+                    if res.boxes is not None:
+                        for b in res.boxes:
+                            cid = int(b.cls[0].item())
+                            if cid >= ROAD_OBSTACLE_ID:
+                                continue
+                            bx1, by1, bx2, by2 = [int(round(v)) for v in b.xyxy[0].tolist()]
+                            b_conf = float(b.conf[0].item())
+                            b_lbl = teacher.names.get(cid, str(cid))
+                            if is_ego_mount_box(bx1, by1, bx2, by2, iw, ih, label=b_lbl):
+                                continue
+                            if sem_verifier is not None and sem_mask is not None:
+                                valid_sem, _ = sem_verifier.verify_box(
+                                    sem_mask, bx1, by1, bx2, by2, b_lbl, b_conf, frame_w=iw, frame_h=ih
+                                )
+                                if not valid_sem:
+                                    continue
+                            bw = (bx2 - bx1) / iw
+                            bh = (by2 - by1) / ih
+                            if bw > 0.008 and bh > 0.008:
+                                cx = ((bx1 + bx2) * 0.5) / iw
+                                cy = ((by1 + by2) * 0.5) / ih
+                                yolo_lines.append(f"{cid} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+
+            if not yolo_lines:
+                continue
+
+            split = "val" if (idx % max(1, int(round(1.0 / val_ratio))) == 0 and len(manifest_items) >= 5) else "train"
+            base = os.path.splitext(img_name)[0][:24]
+            stem = f"ext_srv_{idx:04d}_{base}"
+            ext = os.path.splitext(img_name)[1].lower() or ".jpg"
+            shutil.copy2(img_path, os.path.join(dataset_dir, "images", split, f"{stem}{ext}"))
+            with open(os.path.join(dataset_dir, "labels", split, f"{stem}.txt"), "w", encoding="utf-8") as lf:
+                lf.write("\n".join(yolo_lines) + "\n")
+            stats["external_server_accepted"] += 1
 
     return stats
 
@@ -523,7 +631,14 @@ def build_dataset(
             f"boxes={v_boxes} ego_filtered={v_ego} sem_filtered={v_sem} foggy={v_fog}"
         )
 
-    ext_stats = _import_external_samples(ext_dir, dataset_dir, val_ratio=val_ratio)
+    ext_stats = _import_external_samples(
+        ext_dir,
+        dataset_dir,
+        val_ratio=val_ratio,
+        names_map=names_map,
+        teacher=teacher,
+        sem_verifier=sem_verifier,
+    )
     summary["external_samples"] = ext_stats
 
     data_yaml = {

@@ -1,10 +1,12 @@
 """Multi-model AI verifiers (Semantic Road Gate, Depth Consistency, Cross-Class NMS, Temporal Tracker)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
+
+from distance_models import KalmanDistanceFilter1D, _normalize_depth_2d
 
 
 # Cityscapes 19-class semantic indices (yolo26n-sem.pt)
@@ -158,13 +160,17 @@ class SemanticRoadVerifier:
         y2: int,
         label: str,
         conf: float,
+        frame_w: Optional[int] = None,
+        frame_h: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Validate a 2D box against semantic segmentation classes."""
         if sem_mask is None:
             return True, "ok"
         h, w = sem_mask.shape[:2]
-        cx1, cy1 = max(0, int(x1)), max(0, int(y1))
-        cx2, cy2 = min(w, int(x2)), min(h, int(y2))
+        sx = (w / float(frame_w)) if frame_w and frame_w > 0 else 1.0
+        sy = (h / float(frame_h)) if frame_h and frame_h > 0 else 1.0
+        cx1, cy1 = max(0, int(x1 * sx)), max(0, int(y1 * sy))
+        cx2, cy2 = min(w, int(x2 * sx)), min(h, int(y2 * sy))
         if cx2 <= cx1 or cy2 <= cy1:
             return False, "empty_box"
 
@@ -197,7 +203,7 @@ class SemanticRoadVerifier:
 class DepthSceneVerifier:
     """Uses YOLO26n-Depth for fast metric depth checking and distance calibration."""
 
-    def __init__(self, model_path: Optional[str] = None, imgsz: int = 256) -> None:
+    def __init__(self, model_path: Optional[str] = None, imgsz: int = 384) -> None:
         self.imgsz = imgsz
         self.model = None
         self.model_path = model_path
@@ -230,33 +236,57 @@ class DepthSceneVerifier:
         y2: int,
         pinhole_dist_m: float,
         conf: float,
+        frame_w: Optional[int] = None,
+        frame_h: Optional[int] = None,
+        scale_cal: float = 1.0,
     ) -> Tuple[bool, float, str]:
         """Cross-check bounding box against predicted depth and fuse close/mid metric range."""
-        if depth_map is None:
+        dmap = _normalize_depth_2d(depth_map)
+        if dmap is None:
             return True, pinhole_dist_m, "ok"
 
-        h, w = depth_map.shape[:2]
-        bw = max(1, x2 - x1)
-        bh = max(1, y2 - y1)
+        h, w = dmap.shape
+        eff_w = max(1, int(frame_w)) if frame_w and frame_w > 0 else w
+        eff_h = max(1, int(frame_h)) if frame_h and frame_h > 0 else h
+        if x2 <= x1 or y2 <= y1 or x2 <= 0 or y2 <= 0 or x1 >= eff_w or y1 >= eff_h:
+            return True, pinhole_dist_m, "ok"
+
+        cx1 = max(0.0, min(float(eff_w), float(x1)))
+        cy1 = max(0.0, min(float(eff_h), float(y1)))
+        cx2 = max(0.0, min(float(eff_w), float(x2)))
+        cy2 = max(0.0, min(float(eff_h), float(y2)))
+        if cx2 <= cx1 or cy2 <= cy1:
+            return True, pinhole_dist_m, "ok"
+
+        sx = w / float(eff_w)
+        sy = h / float(eff_h)
+        mx1, my1, mx2, my2 = cx1 * sx, cy1 * sy, cx2 * sx, cy2 * sy
+        bw = max(1.0, mx2 - mx1)
+        bh = max(1.0, my2 - my1)
         # Sample central 60% of the box to avoid background corners
-        ix1 = max(0, int(x1 + 0.2 * bw))
-        iy1 = max(0, int(y1 + 0.2 * bh))
-        ix2 = min(w, int(x2 - 0.2 * bw))
-        iy2 = min(h, int(y2 - 0.2 * bh))
+        ix1 = max(0, int(mx1 + 0.2 * bw))
+        iy1 = max(0, int(my1 + 0.2 * bh))
+        ix2 = min(w, int(mx2 - 0.2 * bw))
+        iy2 = min(h, int(my2 - 0.2 * bh))
         if ix2 <= ix1 or iy2 <= iy1:
-            ix1, iy1, ix2, iy2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+            ix1, iy1, ix2, iy2 = max(0, int(mx1)), max(0, int(my1)), min(w, int(mx2)), min(h, int(my2))
         if ix2 <= ix1 or iy2 <= iy1:
             return True, pinhole_dist_m, "ok"
 
-        core_d = float(np.median(depth_map[iy1:iy2, ix1:ix2]))
+        patch = dmap[iy1:iy2, ix1:ix2]
+        valid = patch[np.isfinite(patch)]
+        if valid.size == 0:
+            return True, pinhole_dist_m, "ok"
+        core_d = float(np.percentile(valid, 35)) * max(0.3, float(scale_cal))
 
         # If a low-conf box claims to be close (<=16m) or floats in upper frame, yet depth is far (>=19.5m) -> reject
-        if conf < 0.48 and pinhole_dist_m <= 16.0 and core_d >= 19.5 and (y1 / max(h, 1)) < 0.35:
+        if conf < 0.48 and pinhole_dist_m <= 16.0 and core_d >= 19.5 and (my1 / max(h, 1)) < 0.35:
             return False, pinhole_dist_m, f"depth_far_mismatch({core_d:.1f}m)"
 
         # YOLO26n-depth saturates around ~22m, so blend only in reliable near/mid range (<= 16m)
         if core_d <= 15.5 and pinhole_dist_m <= 30.0:
-            calibrated = round(max(1.5, 0.65 * pinhole_dist_m + 0.35 * core_d), 1)
+            w_n = 0.55 if core_d <= 12.0 else 0.55 * max(0.0, (24.0 - core_d) / 12.0)
+            calibrated = round(max(1.5, (1.0 - w_n) * pinhole_dist_m + w_n * core_d), 1)
             return True, calibrated, "ok"
 
         return True, pinhole_dist_m, "ok"
@@ -278,6 +308,9 @@ class _TrackState:
     vx_norm: float = 0.0
     vy_norm: float = 0.0
     looming_rate: float = 0.0
+    kalman: Optional[KalmanDistanceFilter1D] = None
+    relative_speed_mps: float = 0.0
+    distance_std_m: float = 0.0
 
 
 @dataclass
@@ -291,10 +324,12 @@ class TrackedCandidate:
     ema_h_ratio: float
     ema_dist_m: float
     looming_rate: float
+    relative_speed_mps: float = 0.0
+    distance_std_m: float = 0.0
 
 
 class TemporalBoxTracker:
-    """Two-stage IoU + velocity tracker to suppress 1-frame hallucinations and stabilize looming rate."""
+    """Two-stage IoU + velocity tracker with 1D Kalman distance/velocity filtering."""
 
     def __init__(self, max_missed: int = 3, iou_match_thresh: float = 0.25) -> None:
         self.max_missed = max_missed
@@ -308,12 +343,12 @@ class TemporalBoxTracker:
 
     def update(
         self,
-        detections: List[Tuple[str, float, Tuple[int, int, int, int], float]],
+        detections: List[Tuple],
         width: int,
         height: int,
         dt_sec: float,
     ) -> List[TrackedCandidate]:
-        """Update tracks with (label, conf, xyxy, dist_m) and return tracked candidates."""
+        """Update tracks with (label, conf, xyxy, dist_m[, obs_sigma_m]) and return tracked candidates."""
         dt = max(dt_sec, 1e-3)
         for t in self._tracks:
             t.age += 1
@@ -322,10 +357,12 @@ class TemporalBoxTracker:
         # Greedy matching by highest confidence (high-conf first, then low-conf)
         ordered_indices = sorted(range(len(detections)), key=lambda i: detections[i][1], reverse=True)
         matched_tracks: set = set()
-        results: List[TrackedCandidate] = []
+        results: List[Optional[TrackedCandidate]] = [None] * len(detections)
 
         for idx in ordered_indices:
-            label, conf, bbox, dist_m = detections[idx]
+            item = detections[idx]
+            label, conf, bbox, dist_m = item[0], item[1], item[2], item[3]
+            obs_sigma = float(item[4]) if len(item) >= 5 else max(0.8, 0.06 * float(dist_m))
             x1, y1, x2, y2 = bbox
             cx_norm = 0.5 * (x1 + x2) / max(width, 1)
             cy_norm = 0.5 * (y1 + y2) / max(height, 1)
@@ -373,12 +410,18 @@ class TemporalBoxTracker:
                 best_t.label = label if conf >= best_t.conf else best_t.label
                 best_t.conf = 0.4 * best_t.conf + 0.6 * conf
                 best_t.ema_h_ratio = 0.45 * best_t.ema_h_ratio + 0.55 * h_ratio
-                best_t.ema_dist_m = 0.45 * best_t.ema_dist_m + 0.55 * dist_m
+                if best_t.kalman is None:
+                    best_t.kalman = KalmanDistanceFilter1D(best_t.ema_dist_m, 0.0)
+                k_dist, k_vel, k_std = best_t.kalman.predict_and_update(dist_m, dt, obs_sigma_m=obs_sigma)
+                best_t.ema_dist_m = k_dist
+                best_t.relative_speed_mps = k_vel
+                best_t.distance_std_m = k_std
                 best_t.looming_rate = (best_t.ema_h_ratio - prev_h) / dt
                 best_t.hits += 1
                 best_t.missed = 0
                 track = best_t
             else:
+                kf = KalmanDistanceFilter1D(dist_m, 0.0)
                 track = _TrackState(
                     track_id=self._next_id,
                     label=label,
@@ -386,11 +429,14 @@ class TemporalBoxTracker:
                     cx_norm=cx_norm,
                     cy_norm=cy_norm,
                     ema_h_ratio=h_ratio,
-                    ema_dist_m=dist_m,
+                    ema_dist_m=float(dist_m),
                     conf=conf,
                     hits=1,
                     age=1,
                     missed=0,
+                    kalman=kf,
+                    relative_speed_mps=0.0,
+                    distance_std_m=obs_sigma,
                 )
                 self._next_id += 1
                 self._tracks.append(track)
@@ -403,19 +449,19 @@ class TemporalBoxTracker:
                 min_hits = 3
             confirmed = track.hits >= min_hits
 
-            results.append(
-                TrackedCandidate(
-                    track_id=track.track_id,
-                    label=track.label,
-                    confidence=conf,
-                    bbox=bbox,
-                    confirmed=confirmed,
-                    hits=track.hits,
-                    ema_h_ratio=round(track.ema_h_ratio, 4),
-                    ema_dist_m=round(track.ema_dist_m, 1),
-                    looming_rate=round(track.looming_rate, 4),
-                )
+            results[idx] = TrackedCandidate(
+                track_id=track.track_id,
+                label=track.label,
+                confidence=conf,
+                bbox=bbox,
+                confirmed=confirmed,
+                hits=track.hits,
+                ema_h_ratio=round(track.ema_h_ratio, 4),
+                ema_dist_m=round(track.ema_dist_m, 1),
+                looming_rate=round(track.looming_rate, 4),
+                relative_speed_mps=round(track.relative_speed_mps, 2),
+                distance_std_m=round(track.distance_std_m, 2),
             )
 
         self._tracks = [t for t in self._tracks if t.missed <= self.max_missed]
-        return results
+        return [r for r in results if r is not None]

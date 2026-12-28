@@ -14,15 +14,19 @@ def export_and_verify(
     onnx_out: str,
     imgsz: int = 320,
     sync_android_path: str = "",
+    end2end: bool = False,
 ) -> None:
     if not os.path.exists(weights_path):
         raise FileNotFoundError(f"Weights not found: {weights_path}")
 
     model = YOLO(weights_path)
-    exported = model.export(format="onnx", imgsz=imgsz, opset=12, simplify=True, dynamic=False)
+    export_kwargs = {"format": "onnx", "imgsz": imgsz, "opset": 12, "simplify": True, "dynamic": False}
+    if end2end:
+        export_kwargs["end2end"] = True
+    exported = model.export(**export_kwargs)
     os.makedirs(os.path.dirname(onnx_out), exist_ok=True)
     if os.path.abspath(exported) != os.path.abspath(onnx_out):
-        shutil.copy2(exported, onnx_out)
+        shutil.move(exported, onnx_out)
 
     sess = ort.InferenceSession(onnx_out, providers=["CPUExecutionProvider"])
     in_meta = sess.get_inputs()[0]
@@ -59,8 +63,14 @@ def main() -> None:
     parser.add_argument("--weights", default=default_weights)
     parser.add_argument("--output", default=default_onnx)
     parser.add_argument("--imgsz", type=int, default=320)
-    parser.add_argument("--aux-imgsz", type=int, default=256)
-    parser.add_argument("--skip-aux", action="store_true", help="Skip exporting Semantic & Depth ONNX models")
+    parser.add_argument("--aux-imgsz", type=int, default=384)
+    parser.add_argument("--end2end", action="store_true", help="Export YOLO26 detector with end2end=True (NMS-free [1, N, 6])")
+    parser.add_argument("--skip-aux", action="store_true", help="Skip exporting auxiliary Depth ONNX model")
+    parser.add_argument(
+        "--with-sem",
+        action="store_true",
+        help="Also export and sync yolo26n_sem.onnx (opt-in; keeps Android APK size bounded by default)",
+    )
     parser.add_argument(
         "--sync-android",
         action="store_true",
@@ -69,14 +79,20 @@ def main() -> None:
     args = parser.parse_args()
 
     assets_dir = os.path.join(root_dir, "android-app", "app", "src", "main", "assets")
-    android_asset = os.path.join(assets_dir, "yolov8n.onnx") if args.sync_android else ""
-    export_and_verify(args.weights, args.output, imgsz=args.imgsz, sync_android_path=android_asset)
+    asset_filename = "yolo26n.onnx" if "yolo26" in os.path.basename(args.weights).lower() else "yolov8n.onnx"
+    android_asset = os.path.join(assets_dir, asset_filename) if args.sync_android else ""
+    export_and_verify(
+        args.weights,
+        args.output,
+        imgsz=args.imgsz,
+        sync_android_path=android_asset,
+        end2end=args.end2end,
+    )
 
     if not args.skip_aux:
-        aux_specs = [
-            ("yolo26n-sem.pt", "yolo26n_sem.onnx"),
-            ("yolo26n-depth.pt", "yolo26n_depth.onnx"),
-        ]
+        aux_specs = [("yolo26n-depth.pt", "yolo26n_depth.onnx")]
+        if args.with_sem:
+            aux_specs.append(("yolo26n-sem.pt", "yolo26n_sem.onnx"))
         for pt_name, onnx_name in aux_specs:
             pt_path = os.path.join(root_dir, "models", "pretrained", pt_name)
             if os.path.exists(pt_path):

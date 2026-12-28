@@ -1,12 +1,20 @@
 """Safety warning (ADAS) module for motorcycle / outdoor adventure video analysis."""
 
-import os
 from dataclasses import dataclass, field
+import os
 from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
+from ai_verifiers import (
+    DepthSceneVerifier,
+    SemanticRoadVerifier,
+    TemporalBoxTracker,
+    cross_class_nms,
+    is_crop_edge_clipped,
+)
+from distance_models import DistanceDiagnosisEngine
 from video_utils import is_ego_mount_box
 
 # COCO class IDs relevant to road & adventure safety (vehicles, pedestrians, road signs, animals)
@@ -118,6 +126,8 @@ class DetectionItem:
     height_ratio: float
     in_corridor: bool
     distance_m: float = 0.0
+    relative_speed_mps: float = 0.0
+    distance_source: str = "GEO_CAL"
 
 
 @dataclass
@@ -134,21 +144,30 @@ class FrameAnalysis:
     warnings: List[str] = field(default_factory=list)
     nearest_distance_m: Optional[float] = None
     far_100m_warning: bool = False
+    depth_map: Optional[np.ndarray] = None
 
 
-def compute_fog_score(frame: np.ndarray) -> float:
-    """Return a normalized fog score in [0, 1] using contrast and edge density."""
-    small = cv2.resize(frame, (320, 180))
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    contrast_std = float(np.std(gray))
-    edges = cv2.Canny(gray, 50, 150)
+def _patch_fog_score(gray_patch: np.ndarray) -> float:
+    contrast_std = float(np.std(gray_patch))
+    edges = cv2.Canny(gray_patch, 50, 150)
     edge_density = float(np.mean(edges > 0))
-    brightness = float(np.mean(gray))
+    brightness = float(np.mean(gray_patch))
 
     low_contrast = max(0.0, min(1.0, (55.0 - contrast_std) / 35.0))
     low_edges = max(0.0, min(1.0, (0.09 - edge_density) / 0.07))
     bright_haze = max(0.0, min(1.0, (brightness - 110.0) / 90.0))
-    return round(0.50 * low_contrast + 0.35 * low_edges + 0.15 * bright_haze, 3)
+    return 0.50 * low_contrast + 0.35 * low_edges + 0.15 * bright_haze
+
+
+def compute_fog_score(frame: np.ndarray) -> float:
+    """Return a normalized fog score in [0, 1] checking both full frame and horizon band."""
+    small = cv2.resize(frame, (320, 180))
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    full_score = _patch_fog_score(gray)
+    # Wet/dark foreground asphalt lowers full-frame brightness; inspect horizon band [0.15h..0.55h]
+    horizon_band = gray[int(0.15 * 180):int(0.55 * 180), :]
+    band_score = _patch_fog_score(horizon_band) if horizon_band.size > 0 else full_score
+    return round(max(full_score, band_score), 3)
 
 
 def apply_clahe_dehaze(frame: np.ndarray, clip_limit: float = 2.4) -> np.ndarray:
@@ -226,20 +245,8 @@ def _nms_raw_detections(
     raw_dets: List[Tuple[str, float, Tuple[int, int, int, int]]],
     iou_thresh: float = 0.45,
 ) -> List[Tuple[str, float, Tuple[int, int, int, int]]]:
-    """Merge full-frame and horizon-zoom detections with class/synonym-aware NMS."""
-    ordered = sorted(raw_dets, key=lambda item: item[1], reverse=True)
-    kept: List[Tuple[str, float, Tuple[int, int, int, int]]] = []
-    for cand in ordered:
-        c_lbl, _, c_box = cand
-        suppressed = False
-        for k_lbl, _, k_box in kept:
-            same_group = (k_lbl == c_lbl) or (k_lbl in SIGN_SYNONYMS and c_lbl in SIGN_SYNONYMS)
-            if same_group and _iou_xyxy(k_box, c_box) > iou_thresh:
-                suppressed = True
-                break
-        if not suppressed:
-            kept.append(cand)
-    return kept
+    """Merge full-frame and horizon-zoom detections with cross-class/synonym-aware NMS."""
+    return cross_class_nms(raw_dets, iou_thresh=iou_thresh)
 
 
 def resolve_default_model(root_dir: Optional[str] = None, open_vocab: bool = False) -> str:
@@ -263,7 +270,12 @@ class SafetyAnalyzer:
         conf_threshold: float = 0.28,
         enable_horizon_zoom: bool = True,
         open_vocab: bool = False,
+        depth_model_path: Optional[str] = None,
+        sem_model_path: Optional[str] = None,
+        enable_depth: bool = True,
+        enable_semantic: bool = False,
     ) -> None:
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         resolved = model_path or resolve_default_model(open_vocab=open_vocab)
         self.open_vocab = open_vocab or ("world" in os.path.basename(resolved).lower())
         if self.open_vocab:
@@ -279,6 +291,22 @@ class SafetyAnalyzer:
         self.model_path = resolved
         self.conf_threshold = conf_threshold
         self.enable_horizon_zoom = enable_horizon_zoom
+        self.enable_depth = enable_depth
+        self.enable_semantic = enable_semantic
+
+        default_depth_pt = os.path.join(base_dir, "models", "pretrained", "yolo26n-depth.pt")
+        resolved_depth = depth_model_path or (default_depth_pt if os.path.exists(default_depth_pt) else None)
+        self.depth_verifier = DepthSceneVerifier(resolved_depth if enable_depth else None)
+
+        default_sem_pt = os.path.join(base_dir, "models", "pretrained", "yolo26n-sem.pt")
+        resolved_sem = sem_model_path or (default_sem_pt if os.path.exists(default_sem_pt) else None)
+        self.sem_verifier = SemanticRoadVerifier(resolved_sem if enable_semantic else None)
+
+        self.distance_engine = DistanceDiagnosisEngine()
+        self.tracker = TemporalBoxTracker()
+        self.last_depth_map: Optional[np.ndarray] = None
+        self._depth_frame_counter = 0
+
         self._prev_small_gray: Optional[np.ndarray] = None
         self._sustained_pan_frames = 0
         self._pan_direction = 0
@@ -291,6 +319,10 @@ class SafetyAnalyzer:
         self._pan_direction = 0
         self._prev_box_heights = []
         self._prev_frame_idx = None
+        self.distance_engine.reset()
+        self.tracker.reset()
+        self.last_depth_map = None
+        self._depth_frame_counter = 0
 
     def _estimate_horizontal_pan(self, frame: np.ndarray, fps: float) -> Tuple[float, bool, bool]:
         small = cv2.resize(frame, (160, 90))
@@ -358,7 +390,11 @@ class SafetyAnalyzer:
         return raw
 
     def analyze_frame(
-        self, frame: np.ndarray, frame_idx: int, fps: float
+        self,
+        frame: np.ndarray,
+        frame_idx: int,
+        fps: float,
+        depth_map: Optional[np.ndarray] = None,
     ) -> Tuple[FrameAnalysis, np.ndarray]:
         height, width = frame.shape[:2]
         timestamp_sec = round(frame_idx / max(fps, 1.0), 2)
@@ -377,28 +413,105 @@ class SafetyAnalyzer:
             # Pass 2: Mid-horizon scan (25-65m)
             hx0, hy0 = int(0.06 * width), int(0.16 * height)
             hx1, hy1 = int(0.94 * width), int(0.66 * height)
+            hw_crop, hh_crop = hx1 - hx0, hy1 - hy0
             horizon_crop = infer_frame[hy0:hy1, hx0:hx1]
             far_conf = max(0.20, self.conf_threshold - 0.06)
-            raw_dets.extend(
-                self._extract_raw_detections(
-                    horizon_crop, far_conf, offset_x=hx0, offset_y=hy0, full_w=width, full_h=height
-                )
-            )
+            for lbl, c_val, (bx1, by1, bx2, by2) in self._extract_raw_detections(
+                horizon_crop, far_conf, offset_x=hx0, offset_y=hy0, full_w=width, full_h=height
+            ):
+                if is_crop_edge_clipped(bx1, by1, bx2, by2, hx0, hy0, hw_crop, hh_crop, width, height):
+                    continue
+                raw_dets.append((lbl, c_val, (bx1, by1, bx2, by2)))
 
             # Pass 3: Deep-horizon telephoto scan (~60-110m road vanishing band)
             dx0, dy0 = int(0.24 * width), int(0.18 * height)
             dx1, dy1 = int(0.76 * width), int(0.48 * height)
+            dw_crop, dh_crop = dx1 - dx0, dy1 - dy0
             deep_crop = infer_frame[dy0:dy1, dx0:dx1]
             deep_conf = max(0.16, self.conf_threshold - 0.11)
             for lbl, c_val, (bx1, by1, bx2, by2) in self._extract_raw_detections(
                 deep_crop, deep_conf, offset_x=dx0, offset_y=dy0, full_w=width, full_h=height
             ):
+                if is_crop_edge_clipped(bx1, by1, bx2, by2, dx0, dy0, dw_crop, dh_crop, width, height):
+                    continue
                 bw_ratio = (bx2 - bx1) / max(width, 1)
                 bh_ratio = (by2 - by1) / max(height, 1)
                 if 0.008 <= bh_ratio <= 0.32 and bw_ratio <= 0.35:
                     raw_dets.append((lbl, c_val, (bx1, by1, bx2, by2)))
 
-        merged_dets = _nms_raw_detections(raw_dets, iou_thresh=0.45)
+        merged_dets = cross_class_nms(raw_dets, iou_thresh=0.45)
+
+        if self.enable_semantic and self.sem_verifier.available and merged_dets:
+            sem_mask = self.sem_verifier.predict_mask(infer_frame)
+            if sem_mask is not None:
+                sem_filtered = []
+                for lbl, c_val, box in merged_dets:
+                    ok_sem, _ = self.sem_verifier.verify_box(
+                        sem_mask, box[0], box[1], box[2], box[3], lbl, c_val, frame_w=width, frame_h=height
+                    )
+                    if ok_sem:
+                        sem_filtered.append((lbl, c_val, box))
+                merged_dets = sem_filtered
+
+        # Run depth verifier on-demand for near/mid objects or every 2nd frame
+        active_depth = depth_map
+        if active_depth is None and self.enable_depth and self.depth_verifier.available and merged_dets:
+            has_near_mid = any(
+                ((b[3] - b[1]) / max(height, 1) >= 0.055) or (b[3] / max(height, 1) >= 0.45)
+                for _, _, b in merged_dets
+            )
+            if has_near_mid or (self._depth_frame_counter % 2 == 0):
+                active_depth = self.depth_verifier.predict_depth_map(infer_frame)
+            self._depth_frame_counter += 1
+        self.last_depth_map = active_depth
+
+        dt_sec = (
+            max(1, frame_idx - self._prev_frame_idx) / max(fps, 1.0)
+            if self._prev_frame_idx is not None and frame_idx > self._prev_frame_idx
+            else 1.0 / max(fps, 1.0)
+        )
+
+        # Estimate multi-cue distance & filter obvious floating sky false alarms via depth
+        pre_candidates: List[Tuple[str, float, Tuple[int, int, int, int], object]] = []
+        depth_kind = "yolo26_depth" if active_depth is not None else "none"
+        depth_scale_cal = 1.0
+        if active_depth is not None and merged_dets:
+            depth_scale_cal = self.distance_engine.calibrate_yolo_depth_frame(
+                merged_dets, active_depth, width, height
+            )
+        for label, conf, (x1, y1, x2, y2) in merged_dets:
+            est = self.distance_engine.estimate_box_distance(
+                label,
+                (x1, y1, x2, y2),
+                width,
+                height,
+                conf=conf,
+                depth_map=active_depth,
+                depth_kind=depth_kind,
+            )
+            if active_depth is not None and self.depth_verifier.available:
+                ok_depth, _, _ = self.depth_verifier.verify_and_calibrate(
+                    active_depth,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    est.geo_distance_m,
+                    conf,
+                    frame_w=width,
+                    frame_h=height,
+                    scale_cal=depth_scale_cal,
+                )
+                if not ok_depth:
+                    continue
+            pre_candidates.append((label, conf, (x1, y1, x2, y2), est))
+
+        # TemporalBoxTracker strictly provides Kalman smoothing & velocity (never drops frame-0/100m dets)
+        tracker_inputs = [
+            (lbl, conf, box, est.distance_m, est.uncertainty_m)
+            for lbl, conf, box, est in pre_candidates
+        ]
+        tracked_list = self.tracker.update(tracker_inputs, width, height, dt_sec)
 
         detections: List[DetectionItem] = []
         overall_risk = "SAFE"
@@ -407,18 +520,19 @@ class SafetyAnalyzer:
         far_trigger = False
         far_100m_trigger = False
         nearest_dist: Optional[float] = None
-        dt_sec = (
-            max(1, frame_idx - self._prev_frame_idx) / max(fps, 1.0)
-            if self._prev_frame_idx is not None and frame_idx > self._prev_frame_idx
-            else 1.0 / max(fps, 1.0)
-        )
 
-        for label, conf, (x1, y1, x2, y2) in merged_dets:
+        for (label, conf, (x1, y1, x2, y2), est), trk in zip(pre_candidates, tracked_list):
             cx = 0.5 * (x1 + x2)
             cx_norm = cx / max(width, 1)
             by = float(y2)
             h_ratio = round((y2 - y1) / max(height, 1), 4)
-            dist_m = estimate_distance_meters(label, h_ratio)
+
+            dist_m = round(trk.ema_dist_m, 1) if trk.hits >= 2 else round(est.distance_m, 1)
+            rel_speed = round(trk.relative_speed_mps, 2) if trk.hits >= 2 else 0.0
+            if est.source == "HYBRID_DEPTH":
+                dist_source = "HYBRID_KALMAN" if trk.hits >= 2 else "HYBRID_DEPTH"
+            else:
+                dist_source = "GEO_KALMAN" if trk.hits >= 2 else "GEO_CAL"
 
             in_danger = _point_in_poly(danger_poly, cx, by)
             in_caution = _point_in_poly(caution_poly, cx, by)
@@ -426,14 +540,14 @@ class SafetyAnalyzer:
             in_100m = _point_in_poly(horizon_100m_poly, cx, by)
             in_corridor = in_danger or in_caution or in_far or in_100m
 
-            looming_rate = 0.0
+            looming_rate = max(0.0, trk.looming_rate) if trk.hits >= 2 else 0.0
             if label in HAZARD_LABELS:
                 curr_box_heights.append((label, cx_norm, h_ratio))
                 matched_prev = [
                     ph for pl, pcx, ph in self._prev_box_heights if pl == label and abs(pcx - cx_norm) <= 0.12
                 ]
                 if matched_prev:
-                    looming_rate = (h_ratio - max(matched_prev)) / dt_sec
+                    looming_rate = max(looming_rate, (h_ratio - max(matched_prev)) / dt_sec)
 
             risk = "SAFE"
             if label in HAZARD_LABELS:
@@ -468,6 +582,8 @@ class SafetyAnalyzer:
                     height_ratio=h_ratio,
                     in_corridor=in_corridor,
                     distance_m=dist_m,
+                    relative_speed_mps=rel_speed,
+                    distance_source=dist_source,
                 )
             )
 
@@ -512,6 +628,7 @@ class SafetyAnalyzer:
             warnings=warnings,
             nearest_distance_m=nearest_dist,
             far_100m_warning=pure_100m_warning,
+            depth_map=active_depth,
         )
         rendered = render_hud(
             infer_frame if is_foggy else frame,

@@ -36,7 +36,10 @@ def run_spectral_on_video(
         if not ok:
             break
         analysis, hud = analyzer.analyze_frame(frame, idx, fps)
-        fusion_canvas, _ = visualizer.render_fusion_frame(frame, hud, analysis)
+        pre_depth = getattr(analyzer, "last_depth_map", None)
+        fusion_canvas, _ = visualizer.render_fusion_frame(
+            frame, hud, analysis, precomputed_depth_map=pre_depth
+        )
         writer.write(fusion_canvas)
 
         if show_window:

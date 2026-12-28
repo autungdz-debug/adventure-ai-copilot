@@ -1,12 +1,15 @@
 """Spectral Point-Cloud (Pseudo-LiDAR) + Radar Sensor Fusion + Camera PiP visualizer."""
 
 from dataclasses import dataclass
+import math
+import os
 from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 import torch
 
-from safety_warning import FrameAnalysis, RISK_COLORS, SafetyAnalyzer, estimate_distance_meters
+from distance_models import DistanceDiagnosisEngine, estimate_aspect_focal_norm
+from safety_warning import DetectionItem, FrameAnalysis, RISK_COLORS, SafetyAnalyzer, estimate_distance_meters
 
 
 @dataclass
@@ -18,14 +21,46 @@ class RadarTarget:
     source: str = "SIM_DEPTH"
 
 
+def _xor_checksum(data: str) -> int:
+    acc = 0
+    for ch in data:
+        acc = (acc ^ ord(ch)) & 0xFF
+    return acc
+
+
 def parse_radar_packet(line: str) -> List[RadarTarget]:
-    """Parse ASCII fusion packet: RADAR:id:dist:speed:angle;id2:dist:speed:angle."""
+    """Parse ASCII fusion packet: RADAR:... or RADAR_V2:<ts>:<tof>:<crc8>|..."""
     line = line.strip()
-    if not line.startswith("RADAR:"):
+    tof_min_m: Optional[float] = None
+    if line.startswith("RADAR_V2:"):
+        content = line[len("RADAR_V2:"):]
+        if "|" not in content:
+            return []
+        header, payload = content.split("|", 1)
+        hparts = header.split(":")
+        if len(hparts) >= 2:
+            try:
+                tof_val = float(hparts[1])
+                if 0.15 <= tof_val < 4.0:
+                    tof_min_m = tof_val
+            except ValueError:
+                tof_min_m = None
+        if len(hparts) >= 3:
+            try:
+                expected_crc = int(hparts[2], 16)
+            except ValueError:
+                return []
+            if expected_crc != _xor_checksum(payload):
+                return []
+    elif line.startswith("RADAR:"):
+        payload = line[len("RADAR:"):]
+    else:
         return []
-    payload = line[len("RADAR:"):]
+
     targets: List[RadarTarget] = []
     for chunk in payload.split(";"):
+        if not chunk:
+            continue
         parts = chunk.split(":")
         if len(parts) != 4:
             continue
@@ -41,28 +76,84 @@ def parse_radar_packet(line: str) -> List[RadarTarget]:
             )
         except ValueError:
             continue
+
+    if tof_min_m is not None:
+        has_close_center = any(abs(t.angle_deg) <= 12.0 and abs(t.dist_m - tof_min_m) <= 0.5 for t in targets)
+        if not has_close_center:
+            targets.append(
+                RadarTarget(
+                    target_id=99,
+                    dist_m=round(tof_min_m, 2),
+                    speed_mps=0.0,
+                    angle_deg=0.0,
+                    source="HW_TOF",
+                )
+            )
     return targets
 
 
 class MonocularDepthEstimator:
-    """Computes normalized inverse depth [0..1] using MiDaS_small with fast gradient fallback."""
+    """Computes metric or normalized inverse depth using local YOLO26n-Depth, MiDaS_small, or geometric fallback."""
 
-    def __init__(self) -> None:
+    def __init__(self, backend: str = "auto", model_path: Optional[str] = None) -> None:
         self.device = torch.device("cpu")
+        self.backend_pref = backend
+        self.active_backend = "geometric"
         self.model = None
         self.transform = None
-        try:
-            self.model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True)
-            self.model.to(self.device).eval()
-            midas_transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True)
-            self.transform = midas_transforms.small_transform
-        except Exception as exc:
-            print(f"[Spectral] MiDaS unavailable ({exc}), using geometric depth fallback.")
-            self.model = None
 
-    def infer_inverse_depth(self, frame_bgr: np.ndarray) -> np.ndarray:
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        yolo_depth_path = model_path or os.path.join(root_dir, "models", "pretrained", "yolo26n-depth.pt")
+
+        if backend in ("auto", "yolo26_depth") and os.path.exists(yolo_depth_path):
+            try:
+                from ultralytics import YOLO
+
+                self.model = YOLO(yolo_depth_path)
+                self.active_backend = "yolo26_depth"
+                return
+            except Exception as exc:
+                print(f"[Spectral] YOLO26n-depth load failed ({exc}), falling back.")
+                self.model = None
+
+        if backend in ("auto", "midas"):
+            try:
+                self.model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small", trust_repo=True)
+                self.model.to(self.device).eval()
+                midas_transforms = torch.hub.load("intel-isl/MiDaS", "transforms", trust_repo=True)
+                self.transform = midas_transforms.small_transform
+                self.active_backend = "midas"
+                return
+            except Exception as exc:
+                print(f"[Spectral] MiDaS unavailable ({exc}), using geometric depth fallback.")
+                self.model = None
+                self.transform = None
+
+    def infer_metric_depth(
+        self,
+        frame_bgr: np.ndarray,
+        precomputed_depth_map: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, str]:
+        """Return (depth_map_hw, kind) where kind is 'yolo26_depth', 'midas_inv', or 'geometric'."""
         h, w = frame_bgr.shape[:2]
-        if self.model is not None and self.transform is not None:
+
+        if precomputed_depth_map is not None and precomputed_depth_map.size > 0:
+            dmap = precomputed_depth_map[0] if precomputed_depth_map.ndim == 3 else precomputed_depth_map
+            if dmap.shape[:2] != (h, w):
+                dmap = cv2.resize(dmap.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+            return dmap.astype(np.float32), "yolo26_depth"
+
+        if self.model is not None and self.active_backend == "yolo26_depth":
+            res = self.model.predict(frame_bgr, imgsz=384, verbose=False)[0]
+            if getattr(res, "depth", None) is not None:
+                dmap = res.depth.data.cpu().numpy()
+                if dmap.ndim == 3:
+                    dmap = dmap[0]
+                if dmap.shape[:2] != (h, w):
+                    dmap = cv2.resize(dmap.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+                return np.clip(dmap.astype(np.float32), 1.2, 40.0), "yolo26_depth"
+
+        if self.model is not None and self.transform is not None and self.active_backend == "midas":
             rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
             input_batch = self.transform(rgb).to(self.device)
             with torch.no_grad():
@@ -76,51 +167,103 @@ class MonocularDepthEstimator:
             depth = pred.cpu().numpy()
             d_min, d_max = float(depth.min()), float(depth.max())
             norm = (depth - d_min) / max(d_max - d_min, 1e-6)
-            return cv2.resize(norm.astype(np.float32), (w, h))
+            return cv2.resize(norm.astype(np.float32), (w, h)), "midas_inv"
 
-        # Geometric fallback: lower pixels + high local edge density appear closer
+        # Fast geometric gradient fallback (preserves 0..1 near-bottom orientation)
         y_grid = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
         grad = np.repeat(y_grid, w, axis=1)
-        return grad
+        return grad, "geometric"
+
+    def infer_inverse_depth(
+        self,
+        frame_bgr: np.ndarray,
+        precomputed_depth_map: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Return normalized inverse depth [0..1] where 1.0=close and 0.0=far."""
+        depth_map, kind = self.infer_metric_depth(frame_bgr, precomputed_depth_map=precomputed_depth_map)
+        if kind == "yolo26_depth":
+            return np.clip(1.0 - (depth_map - 1.5) / 35.0, 0.0, 1.0).astype(np.float32)
+        return np.clip(depth_map, 0.0, 1.0).astype(np.float32)
 
 
 class SpectralFusionVisualizer:
     """Renders 3D-style BEV Spectral Point Cloud + Camera PiP HUD."""
 
-    def __init__(self, canvas_w: int = 1280, canvas_h: int = 720) -> None:
+    def __init__(self, canvas_w: int = 1280, canvas_h: int = 720, depth_backend: str = "auto") -> None:
         self.cw = canvas_w
         self.ch = canvas_h
-        self.depth_estimator = MonocularDepthEstimator()
+        self.depth_estimator = MonocularDepthEstimator(backend=depth_backend)
+        self.distance_engine = DistanceDiagnosisEngine()
+
+    @staticmethod
+    def _match_detection_for_target(
+        tgt: RadarTarget,
+        detections: List[DetectionItem],
+        frame_w: int,
+    ) -> Optional[DetectionItem]:
+        """Match a radar/fusion target to the closest vision detection by spatial (angle_deg, dist_m) cost."""
+        if not detections:
+            return None
+        best_det: Optional[DetectionItem] = None
+        best_cost = float("inf")
+        fw = max(1, frame_w)
+        for det in detections:
+            cx = 0.5 * (det.bbox[0] + det.bbox[2])
+            det_angle = ((cx / fw) - 0.5) * 65.0
+            ang_diff = abs(tgt.angle_deg - det_angle)
+            dist_diff = abs(tgt.dist_m - det.distance_m) if det.distance_m > 0 else 15.0
+            if ang_diff > 22.0 and dist_diff > 18.0:
+                continue
+            cost = (ang_diff / 18.0) + (dist_diff / max(tgt.dist_m, 10.0))
+            if cost < best_cost:
+                best_cost = cost
+                best_det = det
+        return best_det if best_cost <= 1.8 else None
 
     def build_targets_from_fusion(
         self,
         analysis: FrameAnalysis,
         inv_depth: np.ndarray,
         hw_targets: Optional[List[RadarTarget]] = None,
+        raw_depth_map: Optional[np.ndarray] = None,
+        depth_kind: str = "none",
     ) -> List[RadarTarget]:
         if hw_targets:
             return hw_targets
 
-        h, w = inv_depth.shape
+        h, w = inv_depth.shape[:2]
         targets: List[RadarTarget] = []
         for idx, det in enumerate(analysis.detections, start=1):
             x1, y1, x2, y2 = det.bbox
             cx = int(0.5 * (x1 + x2))
-            cy = int(min(h - 1, max(0, y1 + 0.65 * (y2 - y1))))
-            patch = inv_depth[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
-            d_val = float(np.median(patch)) if patch.size > 0 else float(inv_depth[cy, min(w - 1, max(0, cx))])
-            # Combine metric pinhole estimate (supports up to 120m) with MiDaS inverse depth cue
-            pinhole_m = det.distance_m if det.distance_m > 0 else estimate_distance_meters(det.label, det.height_ratio)
-            depth_m = max(1.5, min(120.0, 95.0 * (1.0 - 0.90 * d_val)))
-            dist_m = max(1.5, min(120.0, 0.70 * pinhole_m + 0.30 * depth_m))
+            if det.distance_m > 0 and getattr(det, "distance_source", "") in ("HYBRID_KALMAN", "HYBRID_DEPTH", "GEO_KALMAN"):
+                dist_m = float(det.distance_m)
+                src = getattr(det, "distance_source", "DEPTH+YOLO")
+            elif raw_depth_map is not None and depth_kind in ("yolo26_depth", "midas_inv"):
+                est = self.distance_engine.estimate_box_distance(
+                    det.label,
+                    det.bbox,
+                    w,
+                    h,
+                    conf=det.confidence,
+                    depth_map=raw_depth_map,
+                    depth_kind=depth_kind,
+                )
+                dist_m = est.distance_m
+                src = est.source
+            else:
+                f_y = estimate_aspect_focal_norm(w, h)
+                dist_m = det.distance_m if det.distance_m > 0 else estimate_distance_meters(det.label, det.height_ratio, focal_norm=f_y)
+                src = "DEPTH+YOLO"
+
             angle_deg = ((cx / max(w, 1)) - 0.5) * 65.0
             targets.append(
                 RadarTarget(
                     target_id=idx,
                     dist_m=round(dist_m, 1),
-                    speed_mps=0.0,
+                    speed_mps=round(float(getattr(det, "relative_speed_mps", 0.0)), 2),
                     angle_deg=round(angle_deg, 1),
-                    source="DEPTH+YOLO",
+                    source=src,
                 )
             )
         return targets
@@ -131,16 +274,31 @@ class SpectralFusionVisualizer:
         hud_frame: np.ndarray,
         analysis: FrameAnalysis,
         hw_targets: Optional[List[RadarTarget]] = None,
+        precomputed_depth_map: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, List[RadarTarget]]:
-        inv_depth = self.depth_estimator.infer_inverse_depth(raw_frame)
-        targets = self.build_targets_from_fusion(analysis, inv_depth, hw_targets)
+        shared_depth = precomputed_depth_map if precomputed_depth_map is not None else getattr(analysis, "depth_map", None)
+        depth_map, depth_kind = self.depth_estimator.infer_metric_depth(
+            raw_frame, precomputed_depth_map=shared_depth
+        )
+        if depth_kind == "yolo26_depth":
+            inv_depth = np.clip(1.0 - (depth_map - 1.5) / 35.0, 0.0, 1.0).astype(np.float32)
+        else:
+            inv_depth = np.clip(depth_map, 0.0, 1.0).astype(np.float32)
+
+        targets = self.build_targets_from_fusion(
+            analysis,
+            inv_depth,
+            hw_targets=hw_targets,
+            raw_depth_map=depth_map,
+            depth_kind=depth_kind,
+        )
 
         canvas = np.full((self.ch, self.cw, 3), (12, 14, 18), dtype=np.uint8)
         self._draw_bev_point_cloud(canvas, raw_frame, inv_depth)
         self._draw_radar_grid_and_trajectory(canvas, analysis.overall_risk)
-        self._draw_targets_on_bev(canvas, targets, analysis)
+        self._draw_targets_on_bev(canvas, targets, analysis, frame_w=raw_frame.shape[1])
         self._draw_camera_pip(canvas, hud_frame, inv_depth)
-        self._draw_telemetry_panel(canvas, analysis, targets)
+        self._draw_telemetry_panel(canvas, analysis, targets, frame_w=raw_frame.shape[1])
         return canvas, targets
 
     def _draw_bev_point_cloud(
@@ -240,22 +398,27 @@ class SpectralFusionVisualizer:
         cv2.putText(canvas, "EGO", (bev_cx - 14, bev_bottom + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
 
     def _draw_targets_on_bev(
-        self, canvas: np.ndarray, targets: List[RadarTarget], analysis: FrameAnalysis
+        self,
+        canvas: np.ndarray,
+        targets: List[RadarTarget],
+        analysis: FrameAnalysis,
+        frame_w: int = 1280,
     ) -> None:
         bev_cx = int(self.cw * 0.42)
         bev_bottom = self.ch - 36
         px_per_m_z = (self.ch - 100) / 115.0
         px_per_m_x = 8.5
 
-        for idx, tgt in enumerate(targets):
+        for tgt in targets:
             rad = np.deg2rad(tgt.angle_deg)
             tx = int(bev_cx + tgt.dist_m * np.sin(rad) * px_per_m_x)
             ty = int(bev_bottom - tgt.dist_m * np.cos(rad) * px_per_m_z)
             if not (210 <= tx < self.cw - 15 and 20 <= ty < bev_bottom):
                 continue
 
-            det_label = analysis.detections[idx].label if idx < len(analysis.detections) else "obstacle"
-            det_risk = analysis.detections[idx].risk if idx < len(analysis.detections) else (
+            matched_det = self._match_detection_for_target(tgt, analysis.detections, frame_w)
+            det_label = matched_det.label if matched_det is not None else "obstacle"
+            det_risk = matched_det.risk if matched_det is not None else (
                 "DANGER" if tgt.dist_m <= 6.0 else "CAUTION"
             )
             color = RISK_COLORS[det_risk]
@@ -301,7 +464,11 @@ class SpectralFusionVisualizer:
             cv2.putText(canvas, "SPECTRAL DEPTH MAP", (x0 + 8, dy0 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
     def _draw_telemetry_panel(
-        self, canvas: np.ndarray, analysis: FrameAnalysis, targets: List[RadarTarget]
+        self,
+        canvas: np.ndarray,
+        analysis: FrameAnalysis,
+        targets: List[RadarTarget],
+        frame_w: int = 1280,
     ) -> None:
         cv2.rectangle(canvas, (12, 12), (202, self.ch - 12), (20, 23, 30), -1)
         cv2.rectangle(canvas, (12, 12), (202, self.ch - 12), (48, 54, 68), 1)
@@ -318,7 +485,8 @@ class SpectralFusionVisualizer:
 
         cv2.putText(canvas, "Targets:", (22, 184), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (150, 180, 220), 1)
         for i, tgt in enumerate(targets[:8]):
-            lbl = analysis.detections[i].label if i < len(analysis.detections) else "obj"
+            matched_det = self._match_detection_for_target(tgt, analysis.detections, frame_w)
+            lbl = matched_det.label if matched_det is not None else "obj"
             cv2.putText(
                 canvas,
                 f"#{tgt.target_id} {lbl[:7]} {tgt.dist_m:.1f}m",
