@@ -43,3 +43,24 @@ Ngày cập nhật: 05/12/2026
 - **PoC trên 6 video thực tế (`src/run_poc.py`):**
   - Đã xử lý toàn bộ 7.194 frames trên 6 video Tây Thiên – Tam Đảo, ghi nhận 105 khoảnh khắc vào `outputs/memory.db` (lưu ý: `outputs/report.md` được xuất ở lượt chạy PoC trước bản vá nhãn hỗn hợp `18m + 95m`; logic sửa đã được kiểm chứng bằng unit test hồi quy sau đó).
 - **Lưu ý phạm vi chưa kiểm thử trên thiết bị thật:** Máy tính hiện chưa cắm Redmi Note 12 Pro 4G qua USB (`adb devices` trống), nên kiểm thử chạy thực tế trên phần cứng điện thoại, CameraX, BLE Radar thật và upload qua Wi-Fi LAN cần chạy nghiệm thu trực tiếp khi cài APK lên máy.
+
+---
+
+## 4. Cập nhật Nâng cấp Model Khoảng Cách & `/boost` (`v1.3.0-distance-boost`)
+
+Ngày cập nhật: 28/12/2026
+
+1. **Nâng cấp mô hình chẩn đoán khoảng cách đa tín hiệu (PC + ONNX + Android Parity):**
+   - Bổ sung `src/distance_models.py` (`DistanceDiagnosisEngine`, `KalmanDistanceFilter1D`) và đồng bộ thuật toán sang Android (`DistanceEstimator.kt` với `sampleDirectDepthMap` & `DistanceKalmanTracker`, `overrideDistanceMeters` trong `SafetyModels.kt`, `runDepthPass` chế độ `scale_fill = True` trong `YoloOnnxDetector.kt`) với đủ 21 cặp tiền nghiệm kích thước (`REAL_HEIGHT_METERS` / `REAL_WIDTH_METERS`) và giữ nguyên 14 ID `TARGET_CLASSES`.
+   - Hiệu chuẩn chuẩn hóa tiêu cự đẳng hướng (`estimate_aspect_focal_norm` tỉ lệ theo $\sqrt{W/H}$ bất biến góc xoay 90°), sửa `obs_wh` theo không gian pixel thay vì tọa độ chuẩn hóa, nâng độ phân giải `yolo26n-depth` lên **`384x384`** (`19.81 MB`, `33.8 ms` ORT CPU) kèm **hiệu chuẩn tỷ lệ EMA trực tuyến** và tăng trọng số depth khi vật cản bị che khuất một phần.
+   - Tích hợp `cross_class_nms`, `is_crop_edge_clipped`, kiểm tra sương mù cả vùng chân trời `[0.15h..0.55h]`, đồng bộ lọc ego-mount góc dưới & mũ bảo hiểm, ghép mục tiêu Radar không gian `(angle_deg, dist_m)`, thêm `requestMtu(185)` (`RadarBleClient.kt`), truyền/giải mã `tof_min_m` trong `RADAR_V2` (`esp32_radar_bridge.ino`, `SensorFusionEngine.kt`, `spectral_fusion.py`) và đồng bộ kết quả fusion lên `OverlayView` + `SpectralFusionView`.
+   - Kết quả chuẩn tổng hợp 240 mẫu (`src/distance_benchmark.py`, phiên `boost-03-final`): `hybrid_kalman` giảm **MAE `-94.12%`** (`6.502 m -> 0.382 m`), **RMSE `-92.18%`** (`8.183 m -> 0.640 m`), **Jitter MAD `-93.71%`** (`1.144 m -> 0.072 m`), đạt **`100.00%`** mẫu trong `±15%`. Trên 3 video Tam Đảo đối chiếu với `yolo26n-depth.pt` 768px: trùng lặp liên lớp **`0.00%`**, `<=16m MAE` còn **`1.70 m`** (video dọc) và **`2.00 m`** (video sương mù).
+2. **Thiết lập và chạy thực tế quy trình `/boost` (`run_boost.ps1` + `src/boost_session.py`):**
+   - Phiên 1 (`boost-01-baseline`): phát hiện **`CRITICAL=4`**, **`HIGH=13`**.
+   - Phiên 2 (`boost-02-post-upgrade`): **`PASS` (`exit_code = 0`)**.
+   - Phiên 3 (`boost-03-final`): **`PASS` (`exit_code = 0`, `CRITICAL=0, HIGH=0, MEDIUM=0, LOW=0`)**, **54/54 lượt kiểm thử kết hợp** (`20/20` Python + `17/17` Android Debug + `17/17` Android Release) và đóng gói lại 3 APK Release trong `apk_cai_dat/` (`51.76 MB`, `46.60 MB`, `64.22 MB`).
+3. **Báo cáo chi tiết & nhật ký có thể kiểm tra trực tiếp:**
+   - Báo cáo nâng cấp mô hình khoảng cách: [docs/07-bao-cao-nang-cap-model-khoang-cach.md](07-bao-cao-nang-cap-model-khoang-cach.md)
+   - Báo cáo phiên `/boost` & sửa chữa lỗi: [docs/08-bao-cao-phien-boost-va-sua-chua.md](08-bao-cao-phien-boost-va-sua-chua.md)
+   - Nhật ký JSON/Markdown các phiên `/boost`: `outputs/boost_sessions/boost-01-baseline.*`, `boost-02-post-upgrade.*` và `boost-03-final.*`
+
