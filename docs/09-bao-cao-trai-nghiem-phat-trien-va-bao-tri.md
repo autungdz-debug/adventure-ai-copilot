@@ -222,19 +222,26 @@ Dự án được thực hiện độc lập bởi 01 sinh viên từ khâu phâ
   - Nhánh gốc `main` lưu phiên bản `v1.2.0-100m-sync` (commit `1172412` ngày `16/12/2026`). Toàn bộ bản nâng cấp `v1.3.0-distance-boost` và tính năng OTA Model LAN đã được tách sang nhánh mới `feat/v1.3.0-distance-boost` và đẩy lên `origin` (https://github.com/autungdz-debug/adventure-ai-copilot/pull/new/feat/v1.3.0-distance-boost) gồm các commit sạch: `15f6ede`, `285d056`, `8569cc8`, `6625aa4`. Quy ước đề xuất cho các vòng phát triển tiếp theo là tách nhánh `feat/<tên-tính-năng>` và `fix/<mã-lỗi>` từ `main`, chỉ merge sau khi `.\run_all_tests.ps1` và `.\run_boost.ps1` đạt `exit_code = 0`.
   - *(Chèn ảnh chụp lịch sử Commit / Git Graph / Pull Request từ GitHub tại đây).*
 
-### 2.3. Sản phẩm hoàn thiện (Đầu vào & Đầu ra thực tế)
-1. **Phân tích ADAS & Smart Capture trên video thực tế PC (`src/run_poc.py`):**
-   - **Đầu vào:** 6 file video `.mp4` cung đường Tây Thiên – Tam Đảo (`1280×720` và `720×1280` @ ~30 fps, tổng 7.194 frames; lọc trùng SHA-256 bỏ qua 1 file trùng).
-   - **Đầu ra:** 6 video HUD `outputs/videos/*_analyzed.mp4`, báo cáo `outputs/report.md` và **105 bản ghi ký ức** trong `outputs/memory.db` (`blackbox_incident`: 45, `caution_traffic`: 52, `scenic_moment`: 5, `inattention_alert`: 2, `fog_hazard`: 1).
-   - **Minh họa thực tế đã kiểm tra trực tiếp trong `outputs/captures/`:**
-     - Ảnh `outputs/captures/1795749985973_2808933601/blackbox_incident_t00.17s.jpg` (khung hình ngang `1280×720`): hiển thị banner đỏ `RISK: DANGER | near=16m | t=0.2s | fog=0.08`, 4 tầng hành lang an toàn, phát hiện `[DANGER] person 0.73 16m` và `[CAUTION] car 0.44 34m`, đồng thời lọc bỏ thành công phần mũ bảo hiểm/đầu xe ở mép dưới màn hình.
-     - Ảnh `outputs/captures/1795749986287_2808933601/blackbox_incident_t12.27s.jpg` (khung hình dọc `720×1280` trong sương mù): hiển thị `RISK: DANGER | near=13m | t=12.3s | fog=0.09`, bắt chính xác xe cắt ngang `[DANGER] car 0.82 13m` và xe kế bên `[CAUTION] car 0.87 16m`.
-2. **Chế độ Phổ 3D BEV + Camera PiP (`src/run_spectral_demo.py` & `SpectralFusionView.kt`):**
-   - **Đầu vào:** Khung hình camera + bản đồ độ sâu (`yolo26n-depth` / `MiDaS`) + gói `RADAR_V2` giả lập hoặc từ ESP32 BLE.
-   - **Đầu ra:** Video/Canvas `1280×720` (`outputs/spectral/*_spectral.mp4`) biểu diễn không gian Bird's-Eye View với các vòng cự ly `10m, 25m, 50m, 75m, 100m`, đám mây điểm chiều sâu 3D, vị trí mục tiêu Radar/ToF và cửa sổ Camera thực tế PiP ở góc phải trên.
-3. **Ứng dụng Android & Sync Server LAN (`apk_cai_dat/` + `src/sync_server.py`):**
-   - **Đầu vào:** Luồng CameraX / USB UVC / MP4, dữ liệu BLE `RADAR_V2`, GPS, Gyroscope trên điện thoại.
-   - **Đầu ra:** 3 file APK Release đã ký sẵn (`51.76 MB`, `46.60 MB`, `64.22 MB`), cảnh báo HUD + giọng nói tiếng Việt, và giao diện Web Dashboard tại `http://127.0.0.1:8765` nhận JSON + ảnh Base64 để duyệt `ACCEPTED` / `REJECTED` và xuất CSV / dataset YOLO.
+### 2.3. Nguồn dữ liệu video thực tế & Sản phẩm hoàn thiện
+
+Hệ thống sử dụng nguồn dữ liệu video hành trình thực tế quay trên cung đường Tây Thiên – Tam Đảo (tổng 7 tệp `.mp4` gốc gồm **6 video duy nhất** + 1 tệp trùng SHA-256 tự động lọc bỏ bởi `src/video_utils.py`, tổng cộng **7.194 khung hình / 240,0 giây**), xuất ra 6 video HUD phân tích (`outputs/videos/*_analyzed.mp4`, `458,38 MB`), 6 video Phổ 3D BEV (`outputs/spectral/*_spectral.mp4`, `171,59 MB`), **223 ảnh** trong `outputs/captures/` (gồm cả 5 ảnh `Webcam_PC`) và **105 bản ghi** trong `outputs/memory.db`:
+
+| Mã | Nguồn video đầu vào (Tệp gốc) | Thông số kỹ thuật | Kịch bản giao thông thực tế | Đầu ra đã sinh (`outputs/`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **V1** | `1795749985973_280893360134707748_6805271962643469232.mp4` | `1280×720` @ `30.00 fps` (`203 fr`, `6.8s`, `2.57 MB`) | Đường bằng tiếp cận giao lộ, gờ giảm tốc, xe máy & ô tô phía trước | `..._analyzed.mp4` (`18.01 MB`), `..._spectral.mp4` (`19.09 MB`), 11 ảnh |
+| **V2** | `1795749986120_280893360134707748_6805271962643469232 (1).mp4` *(bản trùng SHA-256 bỏ qua)* | `720×1280` @ `29.99 fps` (`452 fr`, `15.1s`, `5.26 MB`) | Leo dốc đèo gần Villa Phương Nam, quay đầu ngắm cảnh (`126 fr`) | `..._analyzed.mp4` (`39.01 MB`), `..._spectral.mp4` (`20.78 MB`), 21 ảnh |
+| **V3** | `1795749986287_280893360134707748_6805271962643469232.mp4` | `720×1280` @ `30.00 fps` (`626 fr`, `20.9s`, `7.13 MB`) | Đỉnh Tam Đảo sương mù dày (`<15m`), bật CLAHE (`46 fr`), ô tô & người đi bộ | `..._analyzed.mp4` (`30.87 MB`), `..._spectral.mp4` (`28.16 MB`), 27 ảnh |
+| **V4** | `New folder/1795856273230_280893360134707748_6805271962643469232.mp4` | `720×1280` @ `29.99 fps` (`1.740 fr`, `58.0s`, `19.12 MB`) | Đường hỗn hợp đông xe, đoạn thi công, xe tải & tay lái/gương | `..._analyzed.mp4` (`123.85 MB`), `..._spectral.mp4` (`40.14 MB`), 63 ảnh |
+| **V5** | `New folder/1795856273376_280893360134707748_6805271962643469232.mp4` | `720×1280` @ `29.98 fps` (`2.471 fr`, `82.4s`, `27.01 MB`) | Hành trình đèo dài có xe buýt, xe tải, xe máy, xe đạp mật độ cao | `..._analyzed.mp4` (`154.72 MB`), `..._spectral.mp4` (`25.66 MB`), 64 ảnh |
+| **V6** | `New folder/1795856273620_280893360134707748_6805271962643469232.mp4` | `720×1280` @ `29.99 fps` (`1.702 fr`, `56.8s`, `18.70 MB`) | Đoạn dốc nhiều xe máy, xe đạp, người đi bộ & vật cản ven đường | `..._analyzed.mp4` (`91.91 MB`), `..._spectral.mp4` (`37.76 MB`), 32 ảnh |
+
+**Các ảnh minh họa thực tế tiêu biểu đã kiểm tra trực tiếp:**
+1. **ADAS HUD 4 tầng ban ngày (V1):** `outputs/captures/1795749985973_2808933601/blackbox_incident_t00.17s.jpg` (`RISK: DANGER | near=16m`, phát hiện `person 0.73 16m`, `car 0.44 34m`, lọc mũ bảo hiểm đáy khung).
+2. **ADAS trong sương mù Tam Đảo (V3):** `outputs/captures/1795749986287_2808933601/blackbox_incident_t12.27s.jpg` (`fog=0.09`, bắt `car 0.82 13m [DANGER]` & `car 0.87 16m [CAUTION]`).
+3. **Đường đông + công trường + lọc tay lái/gương chiếu hậu (V4):** `outputs/captures/1795856273230_2808933601/blackbox_incident_t00.00s.jpg` (`RISK: DANGER | near=10m`, bắt `car 10m`, công nhân áo cam `person 0.43 23m`, loại bỏ hoàn toàn gương/tay lái).
+4. **Cảnh báo mất tập trung & Auto-Vlog phong cảnh (V2):** `outputs/captures/1795749986120_2808933601/inattention_alert_t13.84s.jpg` (`CANH BAO MAT TAP TRUNG`, `Pan dx: -5.99`) và `scenic_moment_t10.04s.jpg` (ảnh phong cảnh thung lũng Tam Đảo sạch không HUD).
+5. **Chế độ Phổ 3D BEV + Camera PiP (V1 & V4):** `outputs/spectral/1795749985973_2808933601_spectral.mp4` (`#1 motorcy 18.8m`, `#2 car 20.1m` + Spectral Depth Map) và `outputs/spectral/1795856273230_2808933601_spectral.mp4` (`RISK: CAUTION | Nearest: 16.0m`, `#1 car 16.0m`, `#2 car 18.5m`, `#3 car 18.6m`).
+6. **Ứng dụng Android & Sync Server LAN (`apk_cai_dat/` + `src/sync_server.py`):** 3 file APK Release đã ký sẵn (`51.76 MB`, `46.60 MB`, `64.22 MB`) tích hợp OTA Model LAN; Web Dashboard tại `http://127.0.0.1:8765`.
    - *(Lưu ý thực tế: Do PC hiện chưa kết nối thiết bị Redmi Note 12 Pro 4G qua USB, nhóm cần cài APK và chụp bổ sung 2–3 ảnh màn hình app đang chạy trên điện thoại thật để đính kèm vào mục này).*
 
 ---
